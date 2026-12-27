@@ -66,7 +66,8 @@ def summary(st):
         state = es["state"]
     message = es.get("message") or st.get("message") or ""
     if state == "running":
-        message = "副屏已开启 · 1280×800 · 60 fps"
+        target = es.get("target") or [0, 0, 1280, 800, 60]
+        message = f"副屏已开启 · {target[2]}×{target[3]} · {target[4]} Hz"
     return state, message
 
 
@@ -104,8 +105,8 @@ def run_gui():
 
     root = tk.Tk()
     root.title("USB 副屏")
-    root.geometry("460x260")
-    root.minsize(460, 260)
+    root.geometry("510x355")
+    root.minsize(510, 355)
     root.configure(bg="#f3f4f6")
     try:
         import tkinter.font as tkfont
@@ -125,6 +126,32 @@ def run_gui():
     status.pack(fill="x", pady=(16, 4))
     detail = tk.Label(frm, text="正在请求电脑端后台服务…", bg="#f3f4f6", fg="#6b7280", anchor="w", justify="left", wraplength=405)
     detail.pack(fill="x", pady=(0, 8))
+    from usb_touch import Bridge
+    bridge = None
+    enabled = tk.BooleanVar(value=False)
+    def disable_touch():
+        nonlocal bridge
+        enabled.set(False)
+        if bridge:
+            bridge.stop()
+            bridge = None
+        touch_status.configure(text="已关闭")
+
+    def toggle_touch():
+        nonlocal bridge
+        if enabled.get() and ui["state"] == "running":
+            bridge = Bridge()
+            touch_status.configure(text=bridge.status)
+        else:
+            disable_touch()
+
+    row = tk.Frame(frm, bg="#f3f4f6")
+    row.pack(fill="x", pady=6)
+    toggle = tk.Checkbutton(row, text="平板触控", variable=enabled, command=toggle_touch,
+                            state="disabled", bg="#f3f4f6", activebackground="#f3f4f6")
+    toggle.pack(side="left")
+    touch_status = tk.Label(row, text="已关闭", bg="#f3f4f6", fg="#475569")
+    touch_status.pack(side="left", padx=12)
     btn = tk.Button(frm, text="请稍候…", font=("Microsoft YaHei UI", 10), width=16, height=2, relief="flat",
                     bg="#2563eb", fg="white", activebackground="#1d4ed8", activeforeground="white",
                     command=lambda: on_button())
@@ -144,6 +171,13 @@ def run_gui():
     def apply_status(st):
         stt, msg = summary(st)
         ui["state"] = stt
+        toggle.configure(state="normal" if stt == "running" else "disabled")
+        if bridge and stt != "running":
+            disable_touch()
+        elif bridge:
+            touch_status.configure(text=bridge.status)
+            if not bridge.thread.is_alive():
+                enabled.set(False)
         dot.configure(fg=color_for(stt))
         root.title("USB 副屏 · " + ("已开启" if stt == "running" else "已断开" if stt == "idle" else "处理中" if stt in ("starting", "reconnecting", "stopping") else "错误"))
         if stt == "running":
@@ -179,6 +213,7 @@ def run_gui():
             st = alive()
             if st is None:
                 alive_counter[0] += 1
+                disable_touch()
                 if alive_counter[0] > 8:
                     ui["state"] = "error"
                     status.configure(text="后台服务未响应", fg="#b91c1c")
@@ -232,6 +267,7 @@ def run_gui():
             pass
 
     def on_button():
+        disable_touch()
         s = ui["state"]
         if ui["busy"]:
             return
@@ -248,6 +284,7 @@ def run_gui():
             ui["busy"] = False
 
     def on_close():
+        disable_touch()
         s = ui["state"]
         if s in ("running", "starting", "reconnecting", "stopping"):
             if not messagebox.askyesno("USB 副屏", "要断开副屏、恢复电脑原来的显示布局并退出吗？"):
@@ -263,6 +300,8 @@ def run_gui():
     root.after(150, do_start)
     root.after(700, poll)
     root.mainloop()
+    if bridge:
+        bridge.stop()
     return 0
 
 

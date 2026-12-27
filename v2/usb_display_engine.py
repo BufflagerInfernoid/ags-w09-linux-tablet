@@ -1,10 +1,7 @@
 #!/usr/bin/env python3
 """One USB-display streaming session (started by usb_display_agent.py).
 
-Flow: recover leftovers -> snapshot display config -> temporarily arrange the
-MTT VDD to the right of the primary -> launch ffmpeg NVENC -> watch progress,
-layout and stop requests -> reconnect on stream loss -> always restore the
-original DisplayConfig snapshot.
+Follow the MTT screen by device name. Restore only temporary mode changes.
 """
 from __future__ import annotations
 import argparse
@@ -99,11 +96,14 @@ def start_encoder(ffmpeg, output_idx):
     args = [
         str(ffmpeg), "-hide_banner", "-nostats", "-loglevel", "warning",
         "-stats_period", "1", "-progress", "pipe:1",
+        "-probesize", "32", "-analyzeduration", "1", "-fpsprobesize", "0",
         "-f", "lavfi", "-i", f"ddagrab=output_idx={output_idx}:framerate=60:dup_frames=1",
         "-fps_mode", "cfr", "-r", "60", "-c:v", "h264_nvenc",
         "-preset", "p1", "-tune", "ull", "-profile:v", "baseline", "-bf", "0",
-        "-g", "60", "-b:v", "5M", "-maxrate", "7M", "-bufsize", "1M", "-f", "h264",
-        "tcp://172.16.42.1:18944?timeout=6000000",
+        "-delay", "0", "-zerolatency", "1", "-rc-lookahead", "0",
+        "-g", "30", "-b:v", "5M", "-maxrate", "7M", "-bufsize", "200k",
+        "-flush_packets", "1", "-f", "h264",
+        "tcp://172.16.42.1:18944?timeout=6000000&tcp_nodelay=1&send_buffer_size=32768",
     ]
     proc = sp.Popen(args, stdin=sp.PIPE, stdout=sp.PIPE, stderr=sp.STDOUT, bufsize=0)
     box = {"_last": time.monotonic()}
@@ -157,6 +157,23 @@ def control_execution_state(enable):
         pass
 
 
+def follow_vdd(info, baseline):
+    current = wd.screens()
+    v = wd.vdd_screen(current)
+    if (v[0] != info["vdd"] or not v[3] or v[2] & 4
+            or v[3][2:] != wd.expected_mode(v[0])
+            or wd.primary_screen(current)[0] != info["primary"]
+            or {r[0] for r in current} != {r[0] for r in baseline}):
+        raise RuntimeError("副屏已断开或显示模式改变，请检查扩展屏设置")
+    chosen = wd.dxgi_index_for(v[0])
+    if chosen["adapter"] != 0:
+        raise RuntimeError("副屏不在当前采集显卡上")
+    info["target"] = v[3]
+    info["rotation"] = wd.orientation(v[0])
+    log.info("tracking VDD %s at %s output %s", v[0], v[3], chosen["output"])
+    return current, chosen["output"]
+
+
 def run(duration=0.0):
     setup_logging()
     started_wall = time.time()
@@ -175,7 +192,10 @@ def run(duration=0.0):
     snap = wd.snapshot()
     before_screens = [tuple(x) for x in snap["screens"]]
     log.info("original screens: %s", before_screens)
-    wd.save_pending(snap)
+    initial = wd.vdd_screen(before_screens)[3]
+    temporary = not initial or initial[2:] != wd.expected_mode(wd.vdd_screen(before_screens)[0])
+    if temporary:
+        wd.save_pending(snap)
     control_timer_flags(True)
     control_execution_state(True)
     proc = None
@@ -184,11 +204,11 @@ def run(duration=0.0):
     idx = None
     restore_done = False
     try:
-        info = wd.arrange_vdd_to_right()
+        info = wd.prepare_vdd()
         baseline = wd.screens()
         log.info("temporary layout: %s target=%s", baseline, info["target"])
         chosen = wd.dxgi_index_for(info["vdd"])
-        idx = chosen["linear"]
+        baseline, idx = follow_vdd(info, baseline)
         log.info("dxgi output chosen: %s", chosen)
         set_state("starting", "正在连接视频编码器…", target=list(info["target"]), dxgi=chosen, original=snap["screens"])
         attempt = 0
@@ -200,8 +220,7 @@ def run(duration=0.0):
             if duration and time.monotonic() - session_start >= duration:
                 log.info("duration reached; stopping")
                 break
-            if wd.screens() != baseline:
-                raise RuntimeError("显示布局在启动编码器前被改变")
+            baseline, idx = follow_vdd(info, baseline)
             proc, box, args = start_encoder(ffmpeg, idx)
             t0 = time.monotonic()
             last_check = t0
@@ -221,7 +240,7 @@ def run(duration=0.0):
                     set_state("running", "副屏正在传输", fps=box.get("fps"), target=list(info["target"]))
                     log.info("first progress frame=%s fps=%s", box.get("frame"), box.get("fps"))
                 if now - last_check > 0.3:
-                    if wd.screens() != baseline:
+                    if wd.screens() != baseline or wd.orientation(info["vdd"]) != info["rotation"]:
                         reason = "layout"
                         break
                     last_check = now
@@ -240,7 +259,10 @@ def run(duration=0.0):
                 break
             if reason == "layout":
                 stop_encoder(proc)
-                raise RuntimeError("显示布局被改变，已停止投屏")
+                set_state("reconnecting", "正在跟随副屏位置…")
+                time.sleep(0.35)
+                baseline, idx = follow_vdd(info, baseline)
+                continue
             if reason == "stall":
                 log.warning("watchdog: no codec progress for 5s (fps=%s); restarting encoder", box.get("fps"))
             else:
@@ -263,10 +285,10 @@ def run(duration=0.0):
     finally:
         stop_encoder(proc)
         try:
-            after = wd.restore_snapshot(snap)
-            log.info("restored screens: %s", after)
-            restored_ok = (tuple(after) == tuple(before_screens))
-            if restored_ok:
+            if not temporary:
+                restore_done = True
+                log.info("preserving user-selected Windows display arrangement")
+            elif (after := wd.restore_snapshot(snap)) == before_screens:
                 wd.clear_pending()
                 restore_done = True
                 log.info("original display layout restored exactly")

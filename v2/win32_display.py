@@ -203,22 +203,31 @@ def configure_vdd(name, target):
     return _geom(_mode(name, -1))
 
 
-def arrange_vdd_to_right():
-    """Arrange the active VDD right of the primary at 1280x800@60 (temporary)."""
+def orientation(name):
+    mode = _mode(name, -1)
+    if mode is None:
+        raise RuntimeError("虚拟副屏未启用")
+    return struct.unpack_from("I", mode, 84)[0]
+
+
+def expected_mode(name):
+    return (800, 1280, 60) if orientation(name) % 2 else (1280, 800, 60)
+
+
+def prepare_vdd():
+    """Keep Windows' current extended desktop coordinates, including negatives."""
     scr = screens()
-    primary = primary_screen(scr)
     vdd = vdd_screen(scr)
-    other_right = max((r[3][0] + r[3][2]) for r in scr if r[2] & 1 and r[1] != VDD_DESC)
-    target = (int(other_right), 0, 1280, 800, 60)
     if not (vdd[2] & 1):
-        # Same approach as the proven v1 script: enable extend topology, then
-        # position the VDD explicitly at the wanted mode.
         r = u.SetDisplayConfig(0, None, 0, None, 0x84)
         if r:
             raise RuntimeError(f"SetDisplayConfig extend failed code {r}")
         time.sleep(2)
         scr = screens()
         vdd = vdd_screen(scr)
+    if not vdd[3] or vdd[2] & 4:
+        raise RuntimeError("请将 MTT 设为扩展副屏")
+    target = (*vdd[3][:2], *expected_mode(vdd[0]))
     if tuple(vdd[3]) != tuple(target):
         g = configure_vdd(vdd[0], target)
         if tuple(g) != tuple(target):

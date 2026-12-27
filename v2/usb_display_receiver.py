@@ -28,7 +28,9 @@ RUNTIME.mkdir(parents=True, exist_ok=True)
 
 PORT = 18944
 WINDOWS_IP = "172.16.42.2"
-VIEW = VENUS / "view"
+VIEW = VENUS / "view_fast"
+if not VIEW.is_file():
+    VIEW = VENUS / "view"
 STATE_PATH = RUNTIME / "receiver.state"
 COMP_ORIG = RUNTIME / "compositor.orig"
 STOP = False
@@ -213,7 +215,8 @@ def handle_connection(conn, peer):
     begin_compositor()
     view = None
     try:
-        view = subprocess.Popen([str(VIEW), "1"], stdin=subprocess.PIPE, cwd=str(VENUS), env=ENV)
+        # Let the renderer catch up after a startup burst or desktop reconfiguration.
+        view = subprocess.Popen([str(VIEW), "0"], stdin=subprocess.PIPE, cwd=str(VENUS), env=ENV)
         pump(conn, view)
     except Exception:
         log.exception("error while streaming; will accept another connection")

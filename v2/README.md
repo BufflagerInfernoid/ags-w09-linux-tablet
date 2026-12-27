@@ -1,6 +1,6 @@
 # USB 副屏 v2 — 常驻接收、双端一键启动与稳定性改造
 
-> **状态：2026-12-27 18:45 CST — 源码已写入仓库并已部署到开发机，完整端到端验收仍未完成。**
+> 已实测 Windows 副屏从下方移动到左侧再移回，均自动重连。下方为早期测试记录。
 > 验收停下的直接原因：第一次 `/start` 时 Windows 已在锁屏界面，DDAGrab 不出帧（详见文末）。
 > v1 的 60fps 性能成绩仍见 [../docs/60fps-test-record.md](../docs/60fps-test-record.md)；v2 没有改 `view.c` 的 Venus 硬解/显示路径。
 
@@ -16,8 +16,8 @@ v1 的 `usb-live.py` / `live.py` 是开发时一次性脚本：先 SSH 起接收
 - **平板端有启动器**：XFCE 桌面与应用程序菜单里的「USB 副屏」，GTK 3 小窗，打开即自动请求开启，显示状态，并可点关闭。
 - **平板接收常驻**：systemd 用户服务 `usb-display-receiver.service` 一直 `waiting`，可反复接受连接；不是一次性脚本。
 - **断开能重连**：编码器 stall / 退出后自动重试（最长 60 秒窗口 / 90 次，指数退避），接收端继续 accept。
-- **显示布局可恢复**：每个会话保存 DisplayConfig 快照；临时把 MTT VDD 放到主屏右侧 1280×800，**不设为副主屏**；结束时（含异常）`SetDisplayConfig` 还原并用快照比对；崩溃遗留由 `runtime/pending_restore.json` 二次恢复。
-- **按屏找输出**：动态取 VDD 的 DXGI 输出序号（不再硬断言 `(0,1)`），并检测布局被外部改变后安全停止。
+- **显示布局** Windows 已启用 1280×800@60 的 MTT 副屏时沿用当前位置。移动后重新匹配输出并重连，退出保留新位置。只有临时启用副屏或调整分辨率时才保存并还原原始快照。
+- **采集与延迟** 按 MTT 设备名匹配 DXGI 输出，仅使用默认适配器上的扩展副屏。NVENC 关闭前瞻和输出排队，TCP 立即发送，接收端关闭垂直同步以追上积压帧，可能出现撕裂。
 - **不误伤功耗/显示**：投屏期间 `timeBeginPeriod(1)` 与 `SetThreadExecutionState(ES_DISPLAY_REQUIRED|ES_SYSTEM_REQUIRED|ES_CONTINUOUS)`，结束后清除。
 - **日志/状态可读**：`v2/logs/*.log` 轮转日志；`v2/runtime/engine_state.json`、平板 `/run/user/10000/usb-display/receiver.state`。
 
@@ -104,3 +104,15 @@ Windows 桌面「USB 副屏」 / USB-Display.cmd
 - 平板接收服务：`systemctl --user disable --now usb-display-receiver.service` 不影响 v1（但如果 v2 receiver 仍在监听 18944，v1 的接收端口打不开）。
 
 *本文件记录的是 2026-12-27 18:45 的进行中状态，不是“v2 已完成验收”的结论。*
+
+## 方向、触控和低延迟播放
+
+在 Windows 显示设置中选择 MTT 副屏。横向为 1280×800，纵向为 800×1280，均为 60 Hz。更改显示方向会重新连接。DXGI 在此驱动上始终输出面板原生横向像素，用户可按平板摆放选择纵向或纵向翻转。
+
+电脑控制窗勾选「平板触控」后，通过 USB SSH 读取当前 X11 指针并映射至 MTT 副屏。默认关闭。单指点击和拖动会移动电脑鼠标，不提供多点手势。断开或关闭窗口后需要重新开启。
+
+接收服务优先使用 ~/venus60/view_fast，缺失时使用 view。快版开启 AV_CODEC_FLAG_LOW_DELAY。将 view_fast.c 放到平板 ~/venus60，在原有隔离构建环境中运行以下命令。
+
+    gcc -O2 -Inative -Iheaders/usr/include view_fast.c -o view_fast -Lnative/libavcodec -Lnative/libavutil -lavcodec -lavutil -l:libSDL2-2.0.so.0 -l:libEGL.so.1 -l:libGLESv2.so.2
+
+实机 60 秒测试共采样 467 次。通过 USB SSH 读取 X11 测试图案的帧号，启动 6 秒后各 6 秒窗口中位数为 62–63 毫秒。此值不包含液晶响应时间。
