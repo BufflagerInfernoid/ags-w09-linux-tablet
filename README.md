@@ -1,0 +1,119 @@
+
+# 荣耀畅玩平板2 (AGS-W09) → Nura Linux 便携副屏
+
+**阶段总结 · 2026-12-27**
+
+![Nura XFCE 桌面，1280×800 横屏](docs/nura-xfce-1280x800.png)
+
+把一台闲置的荣耀畅玩平板2（AGS-W09，9.6 英寸 1280×800，骁龙425，3GB RAM / 32GB eMMC，原厂 Android 7.0 + EMUI 5.1.3）改造成了一台运行 **Nura Linux** 的小电脑，并通过 **USB-C 数据线** 作为 Windows 的 **1280×800@60fps 扩展显示器**。
+
+> 这是截至 2026-12-27 的成果归档，不是可一键复现的安装包。详细对比数据见 [60fps 测试记录](docs/60fps-test-record.md)。
+
+## 当前能做什么
+
+- **独立启动 Linux 桌面**：Nura edge（原 postmarketOS），内核 `7.1.3-msm89x7`，XFCE + X11 + LightDM 自动登录，1280×800 横屏。
+- **触控可用**：四角校准通过，登录后自动应用旋转与触摸坐标矩阵。
+- **USB 有线副屏**：Windows 增加 1280×800@60Hz 扩展显示器；RTX 4060 用 NVENC 编码，平板用高通 Venus 硬解 + GPU 零拷贝显示。
+- **电源键已适配**：短按熄屏/亮屏；长按约 1 秒打开 XFCE 电源菜单。
+- **USB-C 改装可用**：原 Micro-USB 尾插改成 Type-C 转接尾插，当前插头朝向下的数据传输、USB NCM 网络和副屏输出均已验证。
+- **底层备份完整**：原厂 61 个分区 + 2 份 GPT 共 63 项，6,080,249,856 字节，SHA-256 全部匹配。
+
+## 关键实测数据
+
+| 项目 | 结果 |
+|---|---|
+| 目标 / 输出 | 1280×800 @ 60 Hz；真实 Windows 扩展桌面流 **59.85 fps** |
+| 真实 Windows 扩展桌面，60 秒 | **3591/3591** 帧，59.85 fps；平均码率 4.93 Mbps |
+| 平板负载（真实桌面流） | 整机 CPU 均值 **10%**；CPU / GPU 峰值温度 48 / 47°C |
+| 合成测试流（Venus DRM PRIME） | 3600/3600 帧，60.118 秒；CPU 均值 13.06% / 峰值 30.5%；CPU 核、CPU 集群、GPU、电池峰值 44 / 46 / 49 / 29°C |
+| 优化轨迹 | FFplay 10.9 fps → FFplay OpenGL ES 29.6 fps @30 → 关闭 XFCE 合成 37.1 fps @60 → 自写 Venus 零拷贝管线约 60 fps |
+
+**测量口径**：以上 fps 为 Windows 采集/发送端与平板显示程序的提交帧统计，属于软件计数；没有独立测过 LCD 面板的实际刷新次数，也没有测端到端延迟。
+
+## 技术路线
+
+### 1. 原厂 Android 阶段（已归档）
+
+换 Linux 前，在原厂 Android 7.0 上还完成过：
+
+- `spacedesk` USB 扩展屏可用；
+- PhoneBox 平板端 0.11.2 / 电脑端 0.11.3：把系统 WebView 从 64 升级到 119.0.6045.194 后，中文面板实机运行成功；
+- 面板有 CPU / GPU / 内存 / 网络监控；除原有 DS 用量页外，新增 MiniMax Code 积分自动刷新（约 3 分钟）、DeepSeek 余额 + 最近未归档会话；网易云音乐播放进度通过 BetterNCM 1.3.4 + InfLink-rs 3.4.0 读取；
+- 桌面「平板切换」快捷方式修好了路径，能把电脑端 PhoneBox 移到副屏全屏并设置 135% 字体。
+
+这些随「彻底换 Linux」的决定不再作为主线，只留作阶段记录。
+
+### 2. 刷机与备份（不可逆步骤）
+
+- 通过 **EDL 9008 / Firehose** 备份原厂 **61 个 GPT 分区 + 2 份 GPT**，共 **63 个文件 / 6,080,249,856 字节（5.66 GiB）**；SHA-256 全量比对通过；
+- 写入 20 个工程 bootloader 分区；对照 aboot 源码定位解锁检查后，将 `config` 分区的**最后 1 字节**从 `0x00` 改为 `0x01`；
+- 定制并刷入 `lk2nd`（msm8952 / agassi）；将 **Nura rootfs `qcom-msm89x7.img`（2,393,899,008 字节）** 写入 userdata，并把 lk2nd 持久化在 boot 分区前 512 KiB；
+- 原厂系统已不再使用。**写工程 bootloader 和原厂 bootloader 替换是不可逆的**；本仓库只是总结，不是可照抄的刷机教程。
+
+### 3. Nura Linux 基础适配
+
+- **系统**：Nura edge，内核 `7.1.3-msm89x7`，aarch64；XFCE4 + X11 + LightDM 自动登录。
+- **屏幕**：DSI 面板原生 800×1280 竖屏，`xrandr --rotate right` 转成 1280×800。
+- **触控**：`cyttsp5` 使用 `Coordinate Transformation Matrix = 0 1 0 -1 0 1 0 0 1`，四角准确。
+- **持久化**：旋转、输入矩阵、重启 `xfdesktop`（解决旋转后壁纸只画 800 宽）写入登录后自动启动，重启后仍生效。
+- **已安装**：Firefox 162、xinput、xdotool；USB NCM + SSH 可用；Wi-Fi 已连接。
+- **已知问题**：冷启动时 `cyttsp5` probe 偶发失败（重启可恢复，根因未修）；无 RTC，系统时间会回退。
+
+### 4. 硬件改动
+
+- **Micro-USB → Type-C**：手工拆焊原尾插，换成 Type-C 转接尾插。原 ID 焊盘脱落，不影响设备模式（外设模式不需要 ID）。当前插头方向下数据、USB NCM 和副屏已验证；**充电和翻面方向尚未验证**。
+- **电源键**：短按亮屏/熄屏；长按约 1 秒弹 XFCE 电源菜单，实测正常。
+- **屏幕**：摔落后出现过黑屏和周期性闪烁，后来恢复显示；亮屏瞬间仍有轻微闪烁，暂未处理。本对话没有记录更换屏幕总成。
+- 骁龙 425/GPU 超频、4GB RAM + 64~128GB eMMC 升级目前只是调研，**没有实施**。
+
+### 5. 60fps USB 有线副屏（核心成果）
+
+```text
+Windows
+  ├─ 2560×1600 主屏（保持主屏不动）
+  └─ MTT Virtual Display Driver 1280×800@60，位于主屏右侧（扩展屏）
+        → DXGI Desktop Duplication / ffmpeg ddagrab（output_idx=1）
+        → h264_nvenc（RTX 4060，Baseline，无 B 帧，60fps，约 5 Mbps）
+        → 裸 H.264 over TCP :18944 → USB NCM
+
+平板（Nura Linux）
+  → live.py 接收
+  → qcom-venus / V4L2（/dev/video1）硬解
+  → DRM PRIME NV12 双平面单对象 → DMA-BUF 零拷贝
+  → EGL 外部纹理 → Adreno GPU → DSI 1280×800 横屏显示
+```
+
+- Windows 端 `usb-live.py` 是 DPI-aware 的：**不把虚拟屏设为主屏**；VDD 已启用时复用，未启用才临时启用；保存初始显示布局，异常/退出时回滚。
+- 平板端用从 `jc-kynesim/rpi-ffmpeg` 隔离构建的 FFmpeg（commit `3d2e4f437aa9b4895de92d1175e3bd2a525d1df1`，位于 `~/venus60/native`），自写 `~/venus60/view.c`、`monitor.py`、`nc.py`。
+- 测试时临时关闭 XFCE 合成器，测完恢复。禁止软件回退，保留 X11 横屏与垂直同步。
+- 已验证的本机入口是 `USB-Display.cmd`（调用 `usb-live.py`）；按 `Q` 退出并恢复布局。**目前尚是开发机脚本，未整理成通用发行版**。
+
+## 目前未完成 / 限制
+
+- 插线自动启动副屏、拔线自动恢复未自动化（目前手动运行 `USB-Display.cmd`）。
+- 触摸回传电脑（把平板当触摸副屏）未做。
+- Linux 上的 PhoneBox / 监控面板未完成（旧 WebView 路线已经放弃）。
+- 端到端延迟、整机功耗、真实面板刷新率未独立测量。
+- `cyttsp5` 冷启动偶发失败；亮屏轻闪；Type-C 充电与反插未验证。
+- 工程 bootloader / unlock 机制与 c233 固件的限制仍有历史风险；请保留整机备份。
+
+## 仓库内容
+
+| 文件 | 内容 |
+|---|---|
+| `README.md` | 本总结 |
+| [docs/60fps-test-record.md](docs/60fps-test-record.md) | 各阶段 FFplay/mpv/自写 Venus 管线的完整测试表格与硬件链路细节 |
+| [docs/nura-xfce-1280x800.png](docs/nura-xfce-1280x800.png) | Nura 的 XFCE 横屏桌面截图 |
+
+本仓库只是文字档案。原厂分区备份、rootfs 镜像、VDD 安装包、旧 Android APK 等仍在开发机上，**没有上传到这里**。
+
+## 参考 / 上游
+
+- [PhoneBox](https://github.com/ersinkoc/phonebox)
+- [lk2nd](https://github.com/msm8916-mainline/lk2nd)
+- [Virtual-Display-Driver](https://github.com/VirtualDrivers/Virtual-Display-Driver)
+- [jc-kynesim/rpi-ffmpeg](https://github.com/jc-kynesim/rpi-ffmpeg)
+- [FFmpeg](https://ffmpeg.org)
+- [postmarketOS](https://postmarketos.org)
+
+本次整理依据 [2026-12-27 的 ChatGPT 分享对话](https://chatgpt.com/s/cx_6b30da88a8008191a719efea40ba3810) 及开发机上的交接文档、实测日志。
