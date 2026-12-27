@@ -12,6 +12,8 @@
 > **2026-12-27 更新：** v1 的 60fps 链路上已新增 v2 控制层与双端启动器（平板 GTK 窗口、Windows 控制窗、平板常驻接收、自动重连与布局管理），并补上方向切换重连、单指触控回传和 `view_fast` 低延迟变体。代码与部署位置见 [v2/README.md](v2/README.md)，验证进度和未完成项以该文为准。v1 的 60fps 测量不受影响。
 
 > **2026-12-27 晚更新：** 已部署 `cyttsp5` 触控冷启动修复：重试预算 10→30 并加 10 ms 等待，同步修入 initramfs，另有开机 watchdog 兜底。详见 [docs/touch-cyttsp5-stability.md](docs/touch-cyttsp5-stability.md)。补丁后 2 次启动已确认，多轮连续冷启动 soak 未完成。
+>
+> **2026-12-28 规划（尚未实施）：** 交互、统一控制中心、性能、开机顺序、深色主题与电池管理的 [体验优化路线图](docs/optimization-roadmap.md)。本轮只记录方案、验收与优先级，未改设备设置。
 
 ## 当前能做什么
 
@@ -114,6 +116,7 @@ Windows
 | [docs/v2-tablet-launcher.png](docs/v2-tablet-launcher.png) | 平板端「USB 副屏」启动器截图 |
 | [docs/touch-cyttsp5-stability.md](docs/touch-cyttsp5-stability.md) | cyttsp5 冷启动触控修复：现象、补丁、initramfs 替换、watchdog 与验证边界 |
 | [touch/](touch/) | 可复现补丁、修补后的 cyttsp5 模块、备用 initramfs 与 watchdog 脚本 |
+| [docs/optimization-roadmap.md](docs/optimization-roadmap.md) | 尚未实施的体验优化路线图：7 项需求、统一控制层、性能、电池取证、额外想法与验收门槛 |
 
 v1 部分主要是文字档案；v2 目录新增了可部署的源码与模板。原厂分区备份、rootfs 镜像、VDD 安装包、旧 Android APK 等仍在开发机上，**没有上传到这里**。
 
