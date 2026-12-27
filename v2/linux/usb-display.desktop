@@ -1,0 +1,12 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=USB 副屏
+Name[en]=USB Display
+Comment=通过 USB 数据线开启 1280×800 副屏
+Comment[en]=Start the 1280x800 USB display
+Exec=/usr/bin/python3 /home/user/venus60/v2/usb_display_launcher.py
+Icon=video-display
+Terminal=false
+Categories=Utility;System;
+StartupNotify=true

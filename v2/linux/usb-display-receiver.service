@@ -1,0 +1,22 @@
+[Unit]
+Description=AGS-W09 USB display receiver (venus60 H.264)
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+WorkingDirectory=/home/user/venus60
+Environment=HOME=/home/user
+Environment=DISPLAY=:0
+Environment=XAUTHORITY=/home/user/.Xauthority
+Environment=XDG_RUNTIME_DIR=/run/user/10000
+Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/10000/bus
+ExecStart=/usr/sbin/python3 /home/user/venus60/v2/usb_display_receiver.py
+Restart=always
+RestartSec=1
+TimeoutStopSec=15
+KillMode=mixed
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=default.target

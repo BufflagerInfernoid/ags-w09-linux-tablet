@@ -8,12 +8,14 @@
 把一台闲置的荣耀畅玩平板2（AGS-W09，9.6 英寸 1280×800，骁龙425，3GB RAM / 32GB eMMC，原厂 Android 7.0 + EMUI 5.1.3）改造成了一台运行 **Nura Linux** 的小电脑，并通过 **USB-C 数据线** 作为 Windows 的 **1280×800@60fps 扩展显示器**。
 
 > 这是截至 2026-12-27 的成果归档，不是可一键复现的安装包。详细对比数据见 [60fps 测试记录](docs/60fps-test-record.md)。
+>
+> **2026-12-27 18:45 更新：** v1 的 60fps 链路上已新增 v2 控制层与双端启动器（平板 GTK 窗口、Windows 控制窗、平板常驻接收、自动重连与布局快照恢复）。代码与部署位置见 [v2/README.md](v2/README.md)；**已部署，完整端到端验收尚待 Windows 解锁后完成**，v1 的 60fps 测量不受影响。
 
 ## 当前能做什么
 
 - **独立启动 Linux 桌面**：Nura edge（原 postmarketOS），内核 `7.1.3-msm89x7`，XFCE + X11 + LightDM 自动登录，1280×800 横屏。
 - **触控可用**：四角校准通过，登录后自动应用旋转与触摸坐标矩阵。
-- **USB 有线副屏**：Windows 增加 1280×800@60Hz 扩展显示器；RTX 4060 用 NVENC 编码，平板用高通 Venus 硬解 + GPU 零拷贝显示。
+- **USB 有线副屏**：Windows 增加 1280×800@60Hz 扩展显示器；RTX 4060 用 NVENC 编码，平板用高通 Venus 硬解 + GPU 零拷贝显示（v1 实测）。v2 加上了双端一键启动与常驻控制层，部署就绪、端到端验收未完成，见 [v2/README.md](v2/README.md)。
 - **电源键已适配**：短按熄屏/亮屏；长按约 1 秒打开 XFCE 电源菜单。
 - **USB-C 改装可用**：原 Micro-USB 尾插改成 Type-C 转接尾插，当前插头朝向下的数据传输、USB NCM 网络和副屏输出均已验证。
 - **底层备份完整**：原厂 61 个分区 + 2 份 GPT 共 63 项，6,080,249,856 字节，SHA-256 全部匹配。
@@ -68,6 +70,8 @@
 
 ### 5. 60fps USB 有线副屏（核心成果）
 
+> 下面是 v1 的性能链路与成绩。v2 控制层/启动器见 [v2/README.md](v2/README.md)，没有改 `view.c` 的 Venus 硬解显示路径。
+
 ```text
 Windows
   ├─ 2560×1600 主屏（保持主屏不动）
@@ -86,11 +90,11 @@ Windows
 - Windows 端 `usb-live.py` 是 DPI-aware 的：**不把虚拟屏设为主屏**；VDD 已启用时复用，未启用才临时启用；保存初始显示布局，异常/退出时回滚。
 - 平板端用从 `jc-kynesim/rpi-ffmpeg` 隔离构建的 FFmpeg（commit `3d2e4f437aa9b4895de92d1175e3bd2a525d1df1`，位于 `~/venus60/native`），自写 `~/venus60/view.c`、`monitor.py`、`nc.py`。
 - 测试时临时关闭 XFCE 合成器，测完恢复。禁止软件回退，保留 X11 横屏与垂直同步。
-- 已验证的本机入口是 `USB-Display.cmd`（调用 `usb-live.py`）；按 `Q` 退出并恢复布局。**目前尚是开发机脚本，未整理成通用发行版**。
+- v1 已验证的本机入口是 `usb-live.py`（备份在 `backup-v1-20261227`）；按 `Q` 退出并恢复布局。**目前尚是开发机脚本，未整理成通用发行版**。2026-12-27 起 `USB-Display.cmd` 已改指向 v2 的 `usb_display_ctl.py`；v2 端到端尚待解锁后的 Windows 上验收，回退 v1 可从备份恢复 `USB-Display.cmd`。
 
 ## 目前未完成 / 限制
 
-- 插线自动启动副屏、拔线自动恢复未自动化（目前手动运行 `USB-Display.cmd`）。
+- 插线自动感应（插线即起、拔线自动恢复）未做；v2 已实现“连数据线时任意一端点击启动器即可连上”（[v2/README.md](v2/README.md)），但完整端到端验收尚未完成。
 - 触摸回传电脑（把平板当触摸副屏）未做。
 - Linux 上的 PhoneBox / 监控面板未完成（旧 WebView 路线已经放弃）。
 - 端到端延迟、整机功耗、真实面板刷新率未独立测量。
@@ -104,8 +108,10 @@ Windows
 | `README.md` | 本总结 |
 | [docs/60fps-test-record.md](docs/60fps-test-record.md) | 各阶段 FFplay/mpv/自写 Venus 管线的完整测试表格与硬件链路细节 |
 | [docs/nura-xfce-1280x800.png](docs/nura-xfce-1280x800.png) | Nura 的 XFCE 横屏桌面截图 |
+| [v2/README.md](v2/README.md) | v2 控制服务、平板常驻接收器/GTK 启动器、Windows 控制窗、systemd/.desktop 模板与验证状态 |
+| [docs/v2-tablet-launcher.png](docs/v2-tablet-launcher.png) | 平板端「USB 副屏」启动器截图 |
 
-本仓库只是文字档案。原厂分区备份、rootfs 镜像、VDD 安装包、旧 Android APK 等仍在开发机上，**没有上传到这里**。
+v1 部分主要是文字档案；v2 目录新增了可部署的源码与模板。原厂分区备份、rootfs 镜像、VDD 安装包、旧 Android APK 等仍在开发机上，**没有上传到这里**。
 
 ## 参考 / 上游
 
