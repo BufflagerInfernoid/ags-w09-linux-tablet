@@ -1,0 +1,12 @@
+[Unit]
+Description=Retry boot if the cyttsp5 touchscreen failed to probe
+Documentation=https://github.com/BufflagerInfernoid/ags-w09-linux-tablet
+After=lightdm.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/cyttsp5-autorecover
+TimeoutStartSec=45
+
+[Install]
+WantedBy=multi-user.target

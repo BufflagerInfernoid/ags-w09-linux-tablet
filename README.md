@@ -9,13 +9,15 @@
 
 > 这是截至 2026-12-27 的成果归档，不是可一键复现的安装包。详细对比数据见 [60fps 测试记录](docs/60fps-test-record.md)。
 >
-> **2026-12-27 18:45 更新：** v1 的 60fps 链路上已新增 v2 控制层与双端启动器（平板 GTK 窗口、Windows 控制窗、平板常驻接收、自动重连与布局快照恢复）。代码与部署位置见 [v2/README.md](v2/README.md)；**已部署，完整端到端验收尚待 Windows 解锁后完成**，v1 的 60fps 测量不受影响。
+> **2026-12-27 更新：** v1 的 60fps 链路上已新增 v2 控制层与双端启动器（平板 GTK 窗口、Windows 控制窗、平板常驻接收、自动重连与布局管理），并补上方向切换重连、单指触控回传和 `view_fast` 低延迟变体。代码与部署位置见 [v2/README.md](v2/README.md)，验证进度和未完成项以该文为准。v1 的 60fps 测量不受影响。
+
+> **2026-12-27 晚更新：** 已部署 `cyttsp5` 触控冷启动修复：重试预算 10→30 并加 10 ms 等待，同步修入 initramfs，另有开机 watchdog 兜底。详见 [docs/touch-cyttsp5-stability.md](docs/touch-cyttsp5-stability.md)。补丁后 2 次启动已确认，多轮连续冷启动 soak 未完成。
 
 ## 当前能做什么
 
 - **独立启动 Linux 桌面**：Nura edge（原 postmarketOS），内核 `7.1.3-msm89x7`，XFCE + X11 + LightDM 自动登录，1280×800 横屏。
-- **触控可用**：四角校准通过，登录后自动应用旋转与触摸坐标矩阵。
-- **USB 有线副屏**：Windows 增加 1280×800@60Hz 扩展显示器；RTX 4060 用 NVENC 编码，平板用高通 Venus 硬解 + GPU 零拷贝显示（v1 实测）。v2 加上了双端一键启动与常驻控制层，部署就绪、端到端验收未完成，见 [v2/README.md](v2/README.md)。
+- **触控可用**：四角校准通过，登录后自动应用旋转与触摸坐标矩阵；冷启动 probe 失败已加 `cyttsp5` 重试补丁和 watchdog（[修复记录](docs/touch-cyttsp5-stability.md)）。
+- **USB 有线副屏**：Windows 增加 1280×800@60Hz 扩展显示器；RTX 4060 用 NVENC 编码，平板用高通 Venus 硬解 + GPU 零拷贝显示（v1 实测）。v2 加上了双端一键启动与常驻控制层，并支持方向切换、单指触摸回传和低延迟播放；进度见 [v2/README.md](v2/README.md)。
 - **电源键已适配**：短按熄屏/亮屏；长按约 1 秒打开 XFCE 电源菜单。
 - **USB-C 改装可用**：原 Micro-USB 尾插改成 Type-C 转接尾插，当前插头朝向下的数据传输、USB NCM 网络和副屏输出均已验证。
 - **底层备份完整**：原厂 61 个分区 + 2 份 GPT 共 63 项，6,080,249,856 字节，SHA-256 全部匹配。
@@ -59,7 +61,7 @@
 - **触控**：`cyttsp5` 使用 `Coordinate Transformation Matrix = 0 1 0 -1 0 1 0 0 1`，四角准确。
 - **持久化**：旋转、输入矩阵、重启 `xfdesktop`（解决旋转后壁纸只画 800 宽）写入登录后自动启动，重启后仍生效。
 - **已安装**：Firefox 162、xinput、xdotool；USB NCM + SSH 可用；Wi-Fi 已连接。
-- **已知问题**：冷启动时 `cyttsp5` probe 偶发失败（重启可恢复，根因未修）；无 RTC，系统时间会回退。
+- **触控冷启动修复**：`cyttsp5` 重试预算 10→30、reset 前加 10 ms 等待，并同步写入 initramfs（[记录](docs/touch-cyttsp5-stability.md)）；无 RTC，系统时间会回退。
 
 ### 4. 硬件改动
 
@@ -94,11 +96,11 @@ Windows
 
 ## 目前未完成 / 限制
 
-- 插线自动感应（插线即起、拔线自动恢复）未做；v2 已实现“连数据线时任意一端点击启动器即可连上”（[v2/README.md](v2/README.md)），但完整端到端验收尚未完成。
-- 触摸回传电脑（把平板当触摸副屏）未做。
+- 插线自动感应（插线即起、拔线自动恢复）未做；v2 已实现“连数据线时任意一端点击启动器即可连上”（[v2/README.md](v2/README.md)），验证进度见该文。
+- 单指触摸回传电脑已作为 v2 的「平板触控」选项实现（默认关闭，不支持多点／手势）。
 - Linux 上的 PhoneBox / 监控面板未完成（旧 WebView 路线已经放弃）。
 - 端到端延迟、整机功耗、真实面板刷新率未独立测量。
-- `cyttsp5` 冷启动偶发失败；亮屏轻闪；Type-C 充电与反插未验证。
+- `cyttsp5` 冷启动修复已确认补丁模块加载和 2 次启动，连续多轮 soak 未完成；亮屏轻闪；Type-C 充电与反插未验证。
 - 工程 bootloader / unlock 机制与 c233 固件的限制仍有历史风险；请保留整机备份。
 
 ## 仓库内容
@@ -110,6 +112,8 @@ Windows
 | [docs/nura-xfce-1280x800.png](docs/nura-xfce-1280x800.png) | Nura 的 XFCE 横屏桌面截图 |
 | [v2/README.md](v2/README.md) | v2 控制服务、平板常驻接收器/GTK 启动器、Windows 控制窗、systemd/.desktop 模板与验证状态 |
 | [docs/v2-tablet-launcher.png](docs/v2-tablet-launcher.png) | 平板端「USB 副屏」启动器截图 |
+| [docs/touch-cyttsp5-stability.md](docs/touch-cyttsp5-stability.md) | cyttsp5 冷启动触控修复：现象、补丁、initramfs 替换、watchdog 与验证边界 |
+| [touch/](touch/) | 可复现补丁、修补后的 cyttsp5 模块、备用 initramfs 与 watchdog 脚本 |
 
 v1 部分主要是文字档案；v2 目录新增了可部署的源码与模板。原厂分区备份、rootfs 镜像、VDD 安装包、旧 Android APK 等仍在开发机上，**没有上传到这里**。
 

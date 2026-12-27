@@ -1,0 +1,26 @@
+--- a/drivers/input/touchscreen/cyttsp5.c
++++ b/drivers/input/touchscreen/cyttsp5.c
+@@ -29,7 +29,7 @@
+ #define CY_PIP_1P7_EMPTY_BUF			0xFF00
+ #define CYTTSP5_PREALLOCATED_CMD_BUFFER		32
+ #define CY_BITS_PER_BTN				1
+-#define CY_CORE_STARTUP_RETRY_COUNT		10
++#define CY_CORE_STARTUP_RETRY_COUNT		30
+ #define CY_NUM_BTN_EVENT_ID			GENMASK(CY_BITS_PER_BTN - 1, 0)
+ 
+ #define MAX_AREA				255
+@@ -829,6 +829,14 @@
+ 	int error;
+ 
+ reset:
++	/*
++	 * Observed on Huawei AGS-W09 (msm8917): after the bootloader hands over
++	 * to the application, sysinfo can briefly report zero touch capacity
++	 * (-EINVAL) for about 30-50 ms. The original tight retry loop can run
++	 * out of its budget in that window. Pace the retries and leave enough
++	 * headroom for the application to become ready.
++	 */
++	msleep(10);
+ 	error = cyttsp5_deassert_int(ts);
+ 	if (error) {
+ 		dev_err(ts->dev, "Error on deassert int r=%d\n", error);
