@@ -142,3 +142,13 @@ Windows 桌面「USB 副屏」 / USB-Display.cmd
 - **`usb_touch.py`**：仅选 `15/16/17` 收不到纯触摸屏 `cyttsp5` 的触点，必须同时选 **`XI_RawTouchBegin/Update/End`（18/19/20）**；切勿把非 Raw 的 `21/22/23` 放进根窗口掩码（会 `BadValue` 导致 SOURCE 秒退）。`detail` 必须在 `XFreeEventData` 前读取。`Bridge` 异常写入 `runtime/touch.log` 并等待松开重触；存在 `/run/user/10000/ags-local-app`（本地应用在前台）时本次笔画不注入 Windows。
 - **编码与低延迟显示**：`usb_display_engine.py` 使用单遍 `h264_nvenc -preset p2 -tune ull -profile:v high -bf 0 -rc vbr -cq 20 -g 60 -maxrate rate*2M -bufsize rate*375k`（消除小 VBV 量化泵动导致的投屏闪；**不要用 `multipass fullres`**，实时缓冲可达 1.24s）。`view_fast.c` 用管道 `FIONREAD` 积压 EMA>48000 作跳帧安全阀并每 0.5s 定时心跳；`usb_display_receiver.py` 用 16KB `recv` 平滑入管；保持 `vsync=0`（比 `vsync=1` 快约 40–60ms）。
 - **本地应用与副屏切换**：`ags-browser.py` 打开 Firefox 时临时去掉 `view_sync` 的 `FULLSCREEN`（推流与解码照常，viewer 不重启）并创建 `ags-local-app` 标记；点击 `view_sync` 窗口/任务栏按钮或桌面（或关闭 Firefox）后，`tablet_control.py` 自动恢复副屏全屏。详见 `docs/诊断-20261230.md` §8。
+
+## 2026-12-31 全屏鼠标（四边触摸滑条）
+
+- **入口**：Windows 控制窗新增「全屏鼠标」勾选（`POST /edge-mode/on|off`）；平板控制中心 →「电脑操作」→「全屏鼠标」。平板侧双击左竖条也可退出。切换标记为平板 `/run/user/10000/ags-edge-mode`，不中断推流；停止副屏自动关闭全屏鼠标。
+- **显示**：`view_fast.c` 在开启时用 `glViewport(64,40,1152,720)` 把视频缩小居中（保持 16:10），四边（上下 40px、左右 64px）用 `glScissor` 仅绘制 4 个碳纤维编织小矩形（避免全屏着色器在 Adreno 308 上掉帧；实测开启后 59.83 fps、跳帧 0.25%）。`tablet_control.py` 同时隐藏/恢复 XFCE 面板，不留 Linux 桌面。
+- **手势（`usb_touch.py` SOURCE + Bridge）**：边缘手势自动生效，与「平板触控」勾选独立；中间区域指针仍由「平板触控」控制（内屏坐标按比例映射回 1280×800 VDD）。
+  - 右竖条上下滑 → 鼠标滚轮（`0x0800`）；下滑条左右滑 → 水平滚轮（`0x1000`）。
+  - 左竖条上滑 >60px → Win+Tab；下滑 >60px → Win+D；双击左竖条退出全屏鼠标。
+  - 上滑条左右滑 → 音量（VK_VOLUME_UP/DOWN）或视频进度（左右方向键）；**双击上滑条**切换两种模式（`EDGE_TARGET` 文件 `volume`/`video`）。
+- **关键坑**：SOURCE stdout 返回 bytes，Bridge 解析 `parts` 前必须 `line.decode(...)`；RawTouch 抬起是 `et==24`；SOURCE 批量事件须逐事件驱动，否则快速滑动的移动和抬起在同一批会被合并丢失。

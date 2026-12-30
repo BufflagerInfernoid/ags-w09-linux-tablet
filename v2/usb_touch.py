@@ -1,4 +1,4 @@
-"""Session-only, single-contact Windows touch for the MTT display."""
+"""Session-only, single-contact Windows touch + edge gestures for the MTT display."""
 import base64
 import ctypes as c
 from ctypes import wintypes as W
@@ -7,13 +7,13 @@ import subprocess as sp
 import threading
 import msvcrt
 import time
+import urllib.request
 import win32_display as wd
 
 # Raw XI2 events still reach the root selection under fullscreen SDL view_sync;
-# non-raw Motion/Button events are swallowed by view_sync. Real touchscreens
-# (cyttsp5) emit RawTouchBegin/Update/End rather than RawButton, and pure MT
-# devices have no BTN_LEFT (so mask&256 stays 0). Track touch IDs + left button.
-# Query pointer coords only once per pending batch, keeping idle CPU near zero.
+# non-raw Motion/Button events are swallowed by view_sync. From XI2.h:
+# 18/19/20 are non-raw XI_Touch*, 22/23/24 are XI_RawTouchBegin/Update/End.
+# RawTouch valuators are screen-aligned 0..65535 (no extra CTM rotation).
 SOURCE = r"""
 import ctypes as c, time, pathlib, select, subprocess as sp, re, os
 
@@ -49,8 +49,9 @@ class XIEventMask(c.Structure):
 
 
 class XGenericEventCookie(c.Structure):
-    _fields_ = [("type", c.c_int), ("serial", c.c_ulong), ("send_event", c.c_int), ("display", c.c_void_p),
-                ("extension", c.c_int), ("evtype", c.c_int), ("cookie", c.c_ulong), ("data", c.c_void_p)]
+    _fields_ = [("type", c.c_int), ("serial", c.c_ulong), ("send_event", c.c_int),
+                ("display", c.c_void_p), ("extension", c.c_int), ("evtype", c.c_int),
+                ("cookie", c.c_ulong), ("data", c.c_void_p)]
 
 
 d = c.c_void_p(x.XOpenDisplay(b":0"))
@@ -66,9 +67,6 @@ if xi.XIQueryVersion(d, c.byref(major), c.byref(minor)) != 0:
     raise SystemExit(1)
 
 XI_RawButtonPress, XI_RawButtonRelease, XI_RawMotion = 15, 16, 17
-# From X11/extensions/XI2.h: 18/19/20 are non-raw XI_TouchBegin/Update/End
-# (delivered to touch-owning windows, not root selection); raw touch on root
-# with XIAllMasterDevices is 22/23/24 (XIRawEvent layout).
 XI_RawTouchBegin, XI_RawTouchUpdate, XI_RawTouchEnd = 22, 23, 24
 RAW_EVENTS = (15, 16, 17, 22, 23, 24)
 mask = (c.c_ubyte * 4)()
@@ -84,10 +82,8 @@ SH = x.XDisplayHeight(d, 0)
 
 
 def touch_calibration():
-    # Read cyttsp5 axis ranges (0..65535) and Coordinate Transformation Matrix
-    # for diagnostics. RawTouch valuators are already screen-aligned: Xorg's
-    # libinput/driver applies the rotation before emitting XI_RawTouchBegin,
-    # so applying the CTM again rotates the touch 90 degrees.
+    # Read cyttsp5 axis ranges (0..65535) and CTM for diagnostics.
+    # RawTouch valuators are already screen-aligned; applying CTM rotates 90 deg.
     try:
         long_info = sp.check_output(["xinput", "list", "--long"], text=True, timeout=3)
         props = sp.check_output(["xinput", "list-props", "cyttsp5"], text=True, timeout=3)
@@ -118,6 +114,8 @@ def touch_calibration():
 
 CAL = touch_calibration()
 DBG = pathlib.Path("/home/user/venus60/logs/touch-source.log")
+
+
 def dbg_line(msg):
     try:
         DBG.parent.mkdir(parents=True, exist_ok=True)
@@ -158,7 +156,6 @@ def raw_xy(ck):
 
 
 def to_screen(vx, vy):
-    # RawTouch valuators already follow the rotated 1280x800 screen axes.
     if CAL:
         xmin, xmax, ymin, ymax, _ctm = CAL
         xn = (vx - xmin) / (xmax - xmin)
@@ -185,34 +182,172 @@ def streaming():
 
 
 def detail_of(ck):
-    # XIRawEvent on LP64: ... time at 40 (8 bytes), deviceid at 48, sourceid at 52, detail at 56.
-    # Must be called BEFORE XFreeEventData (which frees cookie.data).
+    # XIRawEvent detail at offset 56; read BEFORE XFreeEventData.
     return c.c_int.from_address(ck.data + 56).value if ck.data else -1
 
 
+FLAG = pathlib.Path("/run/user/10000/ags-panel")
+LOCAL_FLAG = pathlib.Path("/run/user/10000/ags-local-app")
+EDGE_FLAG = pathlib.Path("/run/user/10000/ags-edge-mode")
+EDGE_TARGET = pathlib.Path("/run/user/10000/ags-edge-target")
+# Inner 1152x720 video rect matches view_fast.c glViewport(64,40,1152,720).
+IX0, IX1, IY0, IY1 = 64, 1216, 40, 760
 blocked = False
-flag = pathlib.Path("/run/user/10000/ags-panel")
-local_flag = pathlib.Path("/run/user/10000/ags-local-app")
 touches = set()
 left_button = False
 emitted = None
-prev_down = 0
 px = py = 0
 stamp = 0.0
 alive = 0.0
+gest = None
+edge_stroke = False
+top_tap_at = 0.0
+left_tap_at = 0.0
+last_edge_on = False
+
+
+def ctrl(line):
+    dbg_line("ctrl " + line)
+    print(line, flush=True)
+
+
+def edge_strip(x, y):
+    if y < IY0:
+        return "top"
+    if y >= IY1:
+        return "bottom"
+    if x < IX0:
+        return "left"
+    if x >= IX1:
+        return "right"
+    return "center"
+
+
+def to_pc(x, y):
+    # Map inner tablet rect to full Windows VDD 1280x800.
+    return (int(max(0, min(1279, round((x - IX0) * 1280 / (IX1 - IX0))))),
+            int(max(0, min(799, round((y - IY0) * 800 / (IY1 - IY0))))))
+
+
+def edge_active():
+    if not EDGE_FLAG.exists():
+        return False
+    try:
+        if FLAG.read_text().strip() == "1":
+            return False
+    except OSError:
+        pass
+    return not LOCAL_FLAG.exists()
+
+
+def begin_stroke(x, y, now):
+    global gest, edge_stroke, blocked
+    if edge_active() and edge_strip(x, y) != "center":
+        st = edge_strip(x, y)
+        gest = {"strip": st, "sx": x, "sy": y, "lx": x, "ly": y,
+                "t": now, "acc": 0, "emit_t": now, "fired": False}
+        edge_stroke = True
+        blocked = False
+        dbg_line(f"gesture start strip={st} at {x},{y}")
+        return
+    edge_stroke = False
+    try:
+        blocked = FLAG.read_text().strip() == "1" or LOCAL_FLAG.exists() or (x >= 1210 and 80 <= y <= 145)
+    except OSError:
+        pass
+    pt = to_pc(x, y) if edge_active() else (x, y)
+    emit_pt(pt, 0 if blocked else 1, now)
+
+
+def move_stroke(x, y, now):
+    if gest is None:
+        if (touches or left_button) and not edge_stroke and not blocked:
+            pt = to_pc(x, y) if edge_active() else (x, y)
+            emit_pt(pt, 1, now)
+        return
+    st = gest["strip"]
+    dx = x - gest["lx"]
+    dy = y - gest["ly"]
+    gest["lx"], gest["ly"] = x, y
+    if st == "left":
+        if not gest["fired"]:
+            if gest["sy"] - y > 60:
+                ctrl("G left up")
+                gest["fired"] = True
+            elif y - gest["sy"] > 60:
+                ctrl("G left down")
+                gest["fired"] = True
+    else:
+        gest["acc"] += dy if st == "right" else dx
+        if now - gest["emit_t"] >= .035 or abs(gest["acc"]) >= 24:
+            if gest["acc"]:
+                ctrl(f"G {st} {gest['acc']}")
+            gest["acc"] = 0
+            gest["emit_t"] = now
+
+
+def end_stroke(x, y, now):
+    global gest, edge_stroke, top_tap_at, left_tap_at, last_edge_on, blocked
+    if gest is not None:
+        st = gest["strip"]
+        moved = abs(x - gest["sx"]) + abs(y - gest["sy"])
+        dbg_line(f"end_stroke strip={st} moved={moved} dur={now-gest['t']:.3f} "
+                 f"dt_top={now-top_tap_at:.3f} dt_left={now-left_tap_at:.3f} xy={x},{y}")
+        if st == "top" and moved < 28 and now - gest["t"] < .6:
+            if now - top_tap_at < .6:
+                tgt = EDGE_TARGET.read_text().strip() if EDGE_TARGET.exists() else "volume"
+                tgt = "video" if tgt == "volume" else "volume"
+                EDGE_TARGET.write_text(tgt)
+                ctrl("T " + tgt)
+                top_tap_at = 0.0
+            else:
+                top_tap_at = now
+        elif st == "left" and moved < 28 and now - gest["t"] < .6:
+            if now - left_tap_at < .6:
+                EDGE_FLAG.unlink(missing_ok=True)
+                last_edge_on = False
+                ctrl("T edge_off")
+                left_tap_at = 0.0
+            else:
+                left_tap_at = now
+        gest = None
+        edge_stroke = True
+    emit_pt((x, y), 0, now)
+    blocked = False
+    edge_stroke = False
+
+
+def emit_pt(pt, out, now):
+    global stamp, emitted
+    if emitted is not None and out == emitted[0] and (out != 1 or pt == (emitted[1], emitted[2])) and now - stamp <= .5:
+        return
+    dbg_line(f"emit out={out} pt={pt} gest={gest['strip'] if gest else '-'} blocked={blocked}")
+    print(out, pt[0], pt[1], flush=True)
+    stamp = now
+    emitted = (out, pt[0], pt[1])
+
+
 while True:
     now = time.monotonic()
     if now >= alive:
         if not streaming():
             break
         alive = now + 1.0
+    edge_on = EDGE_FLAG.exists()
+    if edge_on != last_edge_on:
+        last_edge_on = edge_on
+        tgt = EDGE_TARGET.read_text().strip() if EDGE_TARGET.exists() else "volume"
+        ctrl("T " + (tgt if edge_on else "edge_off"))
     if x.XPending(d) == 0:
         select.select([fd], [], [], .05)
-    have = False
-    touch_xy = False
+        if now - stamp > .5:
+            out = 0 if (blocked or edge_stroke) else (1 if (touches or left_button) else 0)
+            emit_pt((px, py), out, now)
+        continue
     budget = 512
     while x.XPending(d) and budget > 0:
         budget -= 1
+        now = time.monotonic()
         x.XNextEvent(d, evp)
         ck = c.cast(evp, c.POINTER(XGenericEventCookie)).contents
         et = -1
@@ -228,56 +363,42 @@ while True:
             dbg_line(f"other et={et} det={det}")
         if et in (22, 23):
             if det >= 0:
+                was_empty = not touches
                 touches.add(det)
             if rxy:
                 px, py = to_screen(*rxy)
-                touch_xy = True
-                dbg_line(f"touch et={et} det={det} raw={rxy[0]:.1f},{rxy[1]:.1f} -> {px},{py} "
-                         f"ptr={qx.value},{qy.value}")
-            have = True
+                dbg_line(f"touch et={et} det={det} raw={rxy[0]:.1f},{rxy[1]:.1f} -> {px},{py}")
+            else:
+                was_empty = False
+            if was_empty:
+                begin_stroke(px, py, now)
+            else:
+                move_stroke(px, py, now)
         elif et == 24:
             dbg_line(f"end et={et} det={det} touches_before={sorted(touches)}")
             touches.discard(det)
-            dbg_line(f"end touches_after={sorted(touches)} btn={left_button}")
-            have = True
-        elif et == 15:
+            if not touches and not left_button:
+                end_stroke(px, py, now)
+        elif et in (15, 16):
             if det == 1:
-                left_button = True
-            dbg_line(f"btn et=15 det={det} touches={sorted(touches)} btn={left_button}")
-            have = True
-        elif et == 16:
-            if det == 1:
-                left_button = False
-            dbg_line(f"btn et=16 det={det} touches={sorted(touches)} btn={left_button}")
-            have = True
+                if et == 15 and not left_button:
+                    left_button = True
+                    if x.XQueryPointer(d, r, *qrefs):
+                        px = max(0, min(SW - 1, qx.value))
+                        py = max(0, min(SH - 1, qy.value))
+                    begin_stroke(px, py, now)
+                elif et == 16:
+                    left_button = False
+                    if x.XQueryPointer(d, r, *qrefs):
+                        px = max(0, min(SW - 1, qx.value))
+                        py = max(0, min(SH - 1, qy.value))
+                    if not touches:
+                        end_stroke(px, py, now)
         elif et == 17:
-            have = True
-    if not have:
-        if now - stamp > .5:
-            out = 0 if blocked else (1 if (touches or left_button) else 0)
-            print(out, px, py, flush=True)
-            stamp = now
-        continue
-    if not touch_xy and x.XQueryPointer(d, r, *qrefs):
-        px = max(0, min(1279, qx.value))
-        py = max(0, min(799, qy.value))
-    down = 1 if (touches or left_button) else 0
-    if not down:
-        blocked = False
-    elif not prev_down:
-        try:
-            blocked = flag.read_text().strip() == "1" or local_flag.exists()
-        except OSError:
-            blocked = local_flag.exists()
-        blocked = blocked or (px >= 1210 and 80 <= py <= 145)
-    prev_down = down
-    out = 0 if blocked else down
-    cur = (out, px, py)
-    if emitted is None or out != emitted[0] or (down and (px, py) != (emitted[1], emitted[2])) or now - stamp > .5:
-        dbg_line(f"emit out={out} px={px} py={py} touches={sorted(touches)} btn={left_button} blocked={blocked}")
-        print(out, px, py, flush=True)
-        stamp = now
-        emitted = cur
+            if x.XQueryPointer(d, r, *qrefs):
+                px = max(0, min(SW - 1, qx.value))
+                py = max(0, min(SH - 1, qy.value))
+            move_stroke(px, py, now)
 """
 from ags_ssh import ssh_base
 SSH=ssh_base()
@@ -318,16 +439,28 @@ def inject(pos,flags,v=None):
     if u.SendInput(len(items),events,c.sizeof(Input))!=len(items):
         raise RuntimeError("Windows 拒绝输入")
 
+def send_input_ev(data,flags):
+    ev=Input(0,Mouse(0,0,data,flags,0,0))
+    if wd.u.SendInput(1,c.byref(ev),c.sizeof(Input))!=1:
+        raise RuntimeError("手势注入失败")
+
+def key_combo(*vks):
+    u=wd.u
+    for vk in vks:u.keybd_event(vk,0,0,0)
+    for vk in reversed(vks):u.keybd_event(vk,0,2,0)
+
 class Bridge:
-    def __init__(self):
+    def __init__(self,forward_touch=False):
         self.cancel=threading.Event()
+        self.forward_touch=forward_touch
+        self.edge_target="volume"
         self.status="正在连接触控…"
         self.last_error=""
         self._log_at=0.0
         self.thread=threading.Thread(target=self.run,daemon=True)
         self.thread.start()
 
-    def log_error(self, exc):
+    def log_error(self,exc):
         self.last_error=repr(exc)
         now=time.monotonic()
         if now-self._log_at<2.0:
@@ -347,17 +480,55 @@ class Bridge:
         self.cancel.set()
         self.thread.join(.4)
 
-    def release(self, last, layout):
+    def release(self,last,layout):
         try:
             if last is not None:
-                inject(last, 0x40000, layout[0] if layout else None)
+                inject(last,0x40000,layout[0] if layout else None)
                 return
         except Exception:
             pass
         try:
-            wd.u.mouse_event(4, 0, 0, 0, 0)
+            wd.u.mouse_event(4,0,0,0,0)
         except Exception:
             pass
+
+    def handle_ctrl(self,parts):
+        if parts[0]=="T":
+            t=parts[1] if len(parts)>1 else ""
+            if t=="edge_off":
+                try:
+                    req=urllib.request.Request("http://127.0.0.1:8000/edge-mode/off",data=b"",method="POST")
+                    urllib.request.urlopen(req,timeout=1.5).read()
+                except Exception:
+                    pass
+                self.status="已关闭 · 全屏鼠标"
+            else:
+                self.edge_target=t
+                self.status="全屏鼠标 · " + ("音量" if t=="volume" else "视频进度")
+            return
+        if parts[0]!="G" or len(parts)<3:
+            return
+        kind=parts[1]
+        if kind=="left":
+            if parts[2]=="up":key_combo(0x5B,0x09)
+            elif parts[2]=="down":key_combo(0x5B,0x44)
+        elif kind in ("right","bottom"):
+            delta=int(parts[2])
+            steps=min(4,max(1,abs(delta)//16))
+            if kind=="right":
+                data=(-120*steps if delta>0 else 120*steps)&0xFFFFFFFF
+                send_input_ev(data,0x0800)
+            else:
+                data=(120*steps if delta>0 else -120*steps)&0xFFFFFFFF
+                send_input_ev(data,0x1000)
+        elif kind=="top":
+            delta=int(parts[2])
+            steps=min(6,max(1,abs(delta)//14))
+            if self.edge_target=="volume":
+                vk=0xAF if delta>0 else 0xAE
+            else:
+                vk=0x27 if delta>0 else 0x25
+            for _ in range(steps):key_combo(vk)
 
     def session(self):
         proc=None
@@ -379,8 +550,13 @@ class Bridge:
                 line=proc.stdout.readline()
                 if not line:raise RuntimeError("连接中断")
                 if self.cancel.is_set():break
-                parts=line.split()
+                parts=line.decode("utf-8","replace").split()
+                if not parts:continue
+                if parts[0] in ("G","T"):
+                    self.handle_ctrl(parts)
+                    continue
                 if len(parts)!=3:continue
+                if not self.forward_touch:continue
                 down,x,y=map(int,parts)
                 try:
                     if not down:
@@ -388,7 +564,8 @@ class Bridge:
                         last=None
                         armed=True
                         layout=None
-                        if not self.cancel.is_set():self.status="已开启 · 单指触控"
+                        if not self.cancel.is_set() and self.status!="触控暂不可用 · 松开重触":
+                            self.status="已开启 · 单指触控"
                         continue
                     if not armed:continue
                     now=time.monotonic()
@@ -408,7 +585,6 @@ class Bridge:
                         last=pos
                     self.status="已开启 · 单指触控"
                 except (ValueError,RuntimeError,OSError) as exc:
-                    # One bad point or transient injection error must not kill the bridge.
                     self.log_error(exc)
                     self.release(last,layout)
                     last=None

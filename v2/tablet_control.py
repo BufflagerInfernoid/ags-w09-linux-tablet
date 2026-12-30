@@ -102,6 +102,15 @@ def network():
     on=command("nmcli","radio","wifi")=="enabled"
     command("nmcli","radio","wifi","off" if on else "on")
     return "Wi-Fi 已关闭" if on else "Wi-Fi 已开启"
+EDGE_FLAG=pathlib.Path("/run/user/10000/ags-edge-mode")
+EDGE_HIDDEN=pathlib.Path("/run/user/10000/ags-edge-hidden")
+def toggle_edge(force=None):
+    on = EDGE_FLAG.exists() if force is None else force
+    if on:EDGE_FLAG.touch()
+    else:EDGE_FLAG.unlink(missing_ok=True)
+    try:request("edge-mode/"+("on" if on else "off"),True)
+    except Exception:pass
+    return "全屏鼠标已开启" if on else "全屏鼠标已关闭"
 def confirm(key):
     dialog=Gtk.MessageDialog(transient_for=panel,modal=True,buttons=Gtk.ButtonsType.OK_CANCEL,
         text="确认"+("重启" if key=="reboot" else "关机")+"平板？")
@@ -302,7 +311,7 @@ pc=page("电脑操作")
 items(pc,[(name,lambda k=k:invoke("action/"+k),None) for name,k in
     [("PhoneBox","phonebox"),("任务管理器","task_manager"),("播放 · 暂停","play_pause"),("静音","mute"),
      ("上一首","previous"),("下一首","next"),("音量 −","volume_down"),("音量 +","volume_up")]]+
-     [("返回",lambda:show_page("控制中心"),None)])
+     [("全屏鼠标",lambda:runjob(toggle_edge),None),("返回",lambda:show_page("控制中心"),None)])
 dashboard=None
 def open_monitor():
     global dashboard,animation
@@ -437,8 +446,30 @@ def check_local_mode():
     elif vwid and "_NET_WM_STATE_FULLSCREEN" in command("xprop","-id",str(vwid),"_NET_WM_STATE"):
         command("xdotool","windowstate","--remove","FULLSCREEN",str(vwid))
 
+edge_shown=False
+def sync_edge_panels():
+    global edge_shown
+    on=EDGE_FLAG.exists()
+    if on==edge_shown:return
+    edge_shown=on
+    if on:
+        wins=[]
+        for args in (("--onlyvisible","--class","^xfce4-panel$"),("--onlyvisible","--name","AGS Orb")):
+            try:wins+=command("xdotool","search",*args).split()
+            except Exception:pass
+        EDGE_HIDDEN.write_text(" ".join(wins))
+        for w in wins:command("xdotool","windowunmap",w)
+        command("busctl","--user","call","org.onboard.Onboard","/org/onboard/Onboard/Keyboard",
+                "org.onboard.Onboard.Keyboard","Hide")
+    else:
+        for w in (EDGE_HIDDEN.read_text().split() if EDGE_HIDDEN.exists() else []):
+            command("xdotool","windowmap",w)
+        EDGE_HIDDEN.unlink(missing_ok=True)
+        if streaming:GLib.timeout_add(300,restore_viewer,animation)
+
 def update():
     global streaming,last_viewer_pid,animation
+    sync_edge_panels()
     try:state=json.loads(pathlib.Path("/run/user/10000/usb-display/receiver.state").read_text())
     except Exception:state={}
     live=state.get("state") in ("streaming","holding")

@@ -97,6 +97,7 @@ class Agent:
         self.proc = None
         self.cancel = None
         self.stopping = False
+        self.edge_mode = False
 
     def _set(self, state, message):
         with self.lock:
@@ -115,6 +116,7 @@ class Agent:
                 "message": self.message,
                 "since": self.since,
                 "engine_pid": self.proc.pid if self.proc is not None else None,
+                "edge_mode": self.edge_mode,
             }
         es = read_engine_state()
         if es and self.proc is not None and es.get("pid") == self.proc.pid:
@@ -124,6 +126,22 @@ class Agent:
             if es.get("state") == "reconnecting":
                 d["state"] = "reconnecting"
         return d
+
+    def set_edge(self, on):
+        cmd = ("touch /run/user/10000/ags-edge-mode" if on else
+               "rm -f /run/user/10000/ags-edge-mode")
+        try:
+            ssh = ssh_base() + [cmd]
+            cp = sp.run(ssh, stdout=sp.PIPE, stderr=sp.PIPE, timeout=8, creationflags=CREATE_NO_WINDOW)
+            if cp.returncode != 0:
+                log.warning("edge-mode remote rc=%s err=%r", cp.returncode, cp.stderr[-200:])
+                return False, "设置全屏鼠标失败"
+        except Exception as e:
+            log.exception("edge-mode remote failed")
+            return False, f"设置全屏鼠标失败: {e}"
+        self.edge_mode = bool(on)
+        log.info("edge-mode=%s", self.edge_mode)
+        return True, "全屏鼠标已开启" if on else "全屏鼠标已关闭"
 
     def start(self):
         with self.lock:
@@ -209,6 +227,8 @@ class Agent:
                 self.since = time.time()
                 return self.status()
             self.stopping = True
+            if self.edge_mode:
+                self.set_edge(False)
             if self.cancel is not None:
                 self.cancel.set()
             if self.proc is not None:
@@ -301,6 +321,12 @@ class Handler(BaseHTTPRequestHandler):
                     self._json(400,{"ok":False,"message":str(error)})
                 else:
                     self._json(200,{"ok":True,"message":"已发送"})
+            elif path.startswith("/edge-mode/"):
+                on = path.endswith("/on")
+                if path not in ("/edge-mode/on", "/edge-mode/off"):
+                    self._json(404, {"ok": False}); return
+                ok, msg = AGENT.set_edge(on)
+                self._json(200 if ok else 500, {"ok": ok, "message": msg, "edge_mode": AGENT.edge_mode})
             elif path=="/reconnect":
                 proc=AGENT.proc
                 if proc and proc.poll() is None:

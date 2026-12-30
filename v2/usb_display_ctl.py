@@ -145,27 +145,51 @@ def run_gui():
     from usb_touch import Bridge
     bridge = None
     enabled = tk.BooleanVar(value=False)
-    def disable_touch():
+    edge = tk.BooleanVar(value=False)
+
+    def stop_bridge():
         nonlocal bridge
-        enabled.set(False)
         if bridge:
             bridge.stop()
             bridge = None
+
+    def disable_touch():
+        enabled.set(False)
+        edge.set(False)
+        stop_bridge()
         touch_status.configure(text="已关闭")
 
-    def toggle_touch():
+    def sync_bridge():
         nonlocal bridge
-        if enabled.get() and ui["state"] == "running":
-            bridge = Bridge()
-            touch_status.configure(text=bridge.status)
+        if ui["state"] != "running" or (not enabled.get() and not edge.get()):
+            stop_bridge()
+            touch_status.configure(text="已关闭")
+            return
+        if bridge is None:
+            bridge = Bridge(forward_touch=enabled.get())
         else:
-            disable_touch()
+            bridge.forward_touch = enabled.get()
+        touch_status.configure(text=bridge.status)
+
+    def toggle_touch():
+        sync_bridge()
+
+    def toggle_edge():
+        on = edge.get() and ui["state"] == "running"
+        try:
+            api("edge-mode/" + ("on" if on else "off"), "POST")
+        except Exception:
+            pass
+        sync_bridge()
 
     row = tk.Frame(frm, bg="#f3f4f6")
     row.pack(fill="x", pady=6)
     toggle = tk.Checkbutton(row, text="平板触控", variable=enabled, command=toggle_touch,
                             state="disabled", bg="#f3f4f6", activebackground="#f3f4f6")
     toggle.pack(side="left")
+    edge_toggle = tk.Checkbutton(row, text="全屏鼠标", variable=edge, command=toggle_edge,
+                                 state="disabled", bg="#f3f4f6", activebackground="#f3f4f6")
+    edge_toggle.pack(side="left", padx=(10, 0))
     touch_status = tk.Label(row, text="已关闭", bg="#f3f4f6", fg="#475569")
     touch_status.pack(side="left", padx=12)
     profiles={"省电 5M":"eco","均衡 8M":"balanced","清晰 10M":"fine","高画质 12M":"max"}
@@ -201,12 +225,16 @@ def run_gui():
         stt, msg = summary(st)
         ui["state"] = stt
         toggle.configure(state="normal" if stt == "running" else "disabled")
-        if bridge and stt != "running":
-            disable_touch()
-        elif bridge:
-            touch_status.configure(text=bridge.status)
-            if not bridge.thread.is_alive():
+        edge_toggle.configure(state="normal" if stt == "running" else "disabled")
+        if stt == "running":
+            want_edge = bool(st.get("edge_mode"))
+            if edge.get() != want_edge:
+                edge.set(want_edge)
+            sync_bridge()
+            if bridge and not bridge.thread.is_alive():
                 enabled.set(False)
+        elif bridge or edge.get():
+            disable_touch()
         mini.configure(text="断开副屏" if stt in ("running","reconnecting") else "连接副屏" if stt in ("idle","error") else "处理中",
                        bg=color_for(stt))
         dot.configure(fg=color_for(stt))

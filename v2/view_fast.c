@@ -35,6 +35,13 @@ GLuint prog=glCreateProgram();
 const char*s[]={"attribute vec2 a; varying vec2 uv;void main(){gl_Position=vec4(a,0.,1.);uv=a*vec2(.5,-.5)+.5;}","#extension GL_OES_EGL_image_external : require\nprecision mediump float;varying vec2 uv;uniform samplerExternalOES t;void main(){gl_FragColor=texture2D(t,uv);}"};
 for(int i=0;i<2;i++){GLuint sh=glCreateShader(i?GL_FRAGMENT_SHADER:GL_VERTEX_SHADER);glShaderSource(sh,1,s+i,NULL);glCompileShader(sh);glAttachShader(prog,sh);}
 glBindAttribLocation(prog,0,"a");glLinkProgram(prog);glUseProgram(prog);check(!glGetError())
+GLuint bprog=glCreateProgram();
+const char*bs[]={"attribute vec2 a;void main(){gl_Position=vec4(a,0.,1.);}",
+ "precision mediump float;void main(){vec2 p=floor(gl_FragCoord.xy*0.2);"
+ "float t=mod(p.x+p.y,2.0),q=mod(p.x-p.y+16.0,2.0);"
+ "float v=mix(0.05,0.11,t*q+(1.0-t)*(1.0-q)*0.5);gl_FragColor=vec4(v,v,v,1.0);}"};
+for(int i=0;i<2;i++){GLuint sh=glCreateShader(i?GL_FRAGMENT_SHADER:GL_VERTEX_SHADER);glShaderSource(sh,1,bs+i,NULL);glCompileShader(sh);glAttachShader(bprog,sh);}
+glBindAttribLocation(bprog,0,"a");glLinkProgram(bprog);glUseProgram(bprog);check(!glGetError())
 float v[]={-1,-1,1,-1,-1,1,1,1};glVertexAttribPointer(0,2,GL_FLOAT,0,0,v);glEnableVertexAttribArray(0);
 GLuint tex;glGenTextures(1,&tex);glBindTexture(GL_TEXTURE_EXTERNAL_OES,tex);
 glTexParameteri(GL_TEXTURE_EXTERNAL_OES,GL_TEXTURE_MIN_FILTER,GL_LINEAR);
@@ -67,6 +74,17 @@ check(l->nb_planes==2)
 #define PL(i) EGL_DMA_BUF_PLANE##i##_FD_EXT,a->objects[l->planes[i].object_index].fd,EGL_DMA_BUF_PLANE##i##_OFFSET_EXT,l->planes[i].offset,EGL_DMA_BUF_PLANE##i##_PITCH_EXT,l->planes[i].pitch
 EGLint attr[]={EGL_WIDTH,f->width,EGL_HEIGHT,f->height,EGL_LINUX_DRM_FOURCC_EXT,l->format,PL(0),PL(1),EGL_NONE};
 EGLImageKHR im=create(e,EGL_NO_CONTEXT,EGL_LINUX_DMA_BUF_EXT,NULL,attr);check(im)
+int edge=access("/run/user/10000/ags-edge-mode",F_OK)==0;
+if(edge){
+ // Draw only the 4 border strips (~194k px instead of 1M full-screen shader).
+ // Top/bottom 40px, left/right 64px -> inner 1152x720 keeps 16:10 aspect.
+ glViewport(0,0,1280,800);glUseProgram(bprog);glEnable(GL_SCISSOR_TEST);
+ glScissor(0,760,1280,40);glDrawArrays(GL_TRIANGLE_STRIP,0,4);
+ glScissor(0,0,1280,40);glDrawArrays(GL_TRIANGLE_STRIP,0,4);
+ glScissor(0,40,64,720);glDrawArrays(GL_TRIANGLE_STRIP,0,4);
+ glScissor(1216,40,64,720);glDrawArrays(GL_TRIANGLE_STRIP,0,4);
+ glDisable(GL_SCISSOR_TEST);glViewport(64,40,1152,720);glUseProgram(prog);
+}else{glViewport(0,0,1280,800);glUseProgram(prog);}
 bind(GL_TEXTURE_EXTERNAL_OES,im);glDrawArrays(GL_TRIANGLE_STRIP,0,4);check(!glGetError())
 // Do not recycle the DMA buffer until the GPU has finished sampling it.
 glFinish();
