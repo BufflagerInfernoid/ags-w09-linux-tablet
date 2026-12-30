@@ -1,7 +1,11 @@
 
 # 荣耀畅玩平板2 (AGS-W09) → Nura Linux 便携副屏
 
-**阶段总结 · 2026-12-27**
+**2026-12-28 更新**　[部署与使用](v2/README.md) · [实测记录与待验收项](docs/交接-20261228.md)
+
+现在可在平板控制中心打开全屏电脑监看，或按需连接 USB 副屏。Windows 采集停滞时会尝试切换到 Windows Graphics Capture。以下原有阶段记录保留作对照。
+
+![平板全屏电脑监看](docs/ags-monitor.png)
 
 ![Nura XFCE 桌面，1280×800 横屏](docs/nura-xfce-1280x800.png)
 

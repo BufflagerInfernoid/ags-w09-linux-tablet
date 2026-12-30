@@ -21,6 +21,7 @@ SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK,SDL_GL_CONTEXT_PROFILE_ES);
 SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION,2);
 SDL_Window*w=SDL_CreateWindow("Venus USB",0,0,1280,800,SDL_WINDOW_OPENGL|SDL_WINDOW_FULLSCREEN_DESKTOP);
 check(w && SDL_GL_CreateContext(w))
+SDL_ShowCursor(SDL_DISABLE); SDL_DisableScreenSaver();
 SDL_GL_SetSwapInterval(argc>1?atoi(argv[1]):1);
 EGLDisplay e=eglGetCurrentDisplay();check(e)
 PFNEGLCREATEIMAGEKHRPROC create=(void*)eglGetProcAddress("eglCreateImageKHR");
@@ -35,13 +36,23 @@ float v[]={-1,-1,1,-1,-1,1,1,1};glVertexAttribPointer(0,2,GL_FLOAT,0,0,v);glEnab
 GLuint tex;glGenTextures(1,&tex);glBindTexture(GL_TEXTURE_EXTERNAL_OES,tex);
 glTexParameteri(GL_TEXTURE_EXTERNAL_OES,GL_TEXTURE_MIN_FILTER,GL_LINEAR);
 uint8_t buf[65536+AV_INPUT_BUFFER_PADDING_SIZE];int n,count=0,in=0;Uint64 start=0;
-do{n=read(0,buf,65536);check(n>=0) memset(buf+n,0,AV_INPUT_BUFFER_PADDING_SIZE);
+FILE *trace=getenv("AGS_TRACE")?fopen("/run/user/10000/usb-display/frames.txt","a"):NULL;
+int skip=0,decoded=0; Uint64 base=0,prev=0,base_frame=0;
+do{n=read(0,buf,65536);Uint64 rx=SDL_GetPerformanceCounter();check(n>=0) memset(buf+n,0,AV_INPUT_BUFFER_PADDING_SIZE);
 int left=n;do{
 int b=av_parser_parse2(p,c,&pkt->data,&pkt->size,buf+n-left,left,AV_NOPTS_VALUE,AV_NOPTS_VALUE,0);check(b>=0)left-=b;
 if(!pkt->size && n)continue;
 again: if(pkt->size)in++;
 int r=avcodec_send_packet(c,pkt->size?pkt:NULL);check(r>=0)
 while((r=avcodec_receive_frame(c,f))>=0){
+Uint64 now=SDL_GetTicks64(),done=SDL_GetPerformanceCounter();
+decoded++;
+if(!base || now-prev>150){base=now;base_frame=decoded;}
+prev=now;
+// Decode reference frames, but avoid queuing late frames for display.
+if(now>base+(decoded-base_frame)*1000/60+26 && skip<decoded && n && decoded%4){
+    ++skip;av_frame_unref(f);continue;
+}
 check(f->format==AV_PIX_FMT_DRM_PRIME)
 AVDRMFrameDescriptor*a=(void*)f->data[0]; AVDRMLayerDescriptor*l=&a->layers[0];
 if(!count)fprintf(stderr,"PRIME %.4s %dx%d planes %d objects %d pitch %ld offset %ld\n",(char*)&l->format,f->width,f->height,l->nb_planes,a->nb_objects,l->planes[0].pitch,l->planes[1].offset);
@@ -50,8 +61,17 @@ check(l->nb_planes==2)
 EGLint attr[]={EGL_WIDTH,f->width,EGL_HEIGHT,f->height,EGL_LINUX_DRM_FOURCC_EXT,l->format,PL(0),PL(1),EGL_NONE};
 EGLImageKHR im=create(e,EGL_NO_CONTEXT,EGL_LINUX_DMA_BUF_EXT,NULL,attr);check(im)
 bind(GL_TEXTURE_EXTERNAL_OES,im);glDrawArrays(GL_TRIANGLE_STRIP,0,4);check(!glGetError())
-SDL_GL_SwapWindow(w);destroy(e,im);av_frame_unref(old);av_frame_move_ref(old,f);SDL_PumpEvents();
-if(!count)start=SDL_GetTicks64();count++;if(count%300==0)fprintf(stderr,"swap %d elapsed %lu\n",count,SDL_GetTicks64()-start);
+// Do not recycle the DMA buffer until the GPU has finished sampling it.
+glFinish();
+SDL_GL_SwapWindow(w);
+if(trace)fprintf(trace,"%d %d %llu %llu %llu %llu\n",decoded,skip,
+ (unsigned long long)rx,(unsigned long long)done,(unsigned long long)SDL_GetPerformanceCounter(),
+ (unsigned long long)SDL_GetPerformanceFrequency());
+destroy(e,im);av_frame_unref(old);av_frame_move_ref(old,f);SDL_PumpEvents();
+if(!count)start=SDL_GetTicks64();count++;if(count%30==0){
+    printf("%d %d %d %lu\n",in,count,skip,SDL_GetTicks64()-start); fflush(stdout);
+    if(trace)fflush(trace);
+}
 }
 if(!n && pkt->size){pkt->size=0;goto again;}
 }while(left);}while(n);

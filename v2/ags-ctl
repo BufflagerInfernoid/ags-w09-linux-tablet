@@ -1,0 +1,42 @@
+#!/usr/sbin/python3
+"""Local-only tablet diagnostics and user shortcuts."""
+import json, os, subprocess as sp, sys
+from pathlib import Path
+os.environ.setdefault('DISPLAY',':0')
+os.environ.setdefault('XDG_RUNTIME_DIR','/run/user/'+str(os.getuid()))
+os.environ.setdefault('DBUS_SESSION_BUS_ADDRESS','unix:path='+os.environ['XDG_RUNTIME_DIR']+'/bus')
+conf=Path.home()/'.config/ags-shortcuts.json'
+def cmd(*args):
+    try:return sp.check_output(args,timeout=3,text=True,stderr=sp.DEVNULL).strip()
+    except (OSError,sp.SubprocessError):return ''
+def read(p):
+    try:return Path(p).read_text().strip()
+    except OSError:return '?'
+def doctor():
+    touch=cmd('xinput','list-props','cyttsp5')
+    matrix=next((line.split(':',1)[1] for line in touch.splitlines() if 'Transformation Matrix' in line),'')
+    ready=any('Device Enabled' in l and l.endswith('1') for l in touch.splitlines())
+    mapped=[float(x) for x in matrix.split(',') if x.strip()]==[0,1,0,-1,0,1,0,0,1]
+    print('触控    '+('横屏正常' if ready and mapped else '检查驱动或映射'))
+    display=cmd('xrandr','--current')
+    print('显示    '+('1280 × 800 横屏' if '1280x800+0+0 right' in display else '请检查方向'))
+    print('桌面    '+('运行中' if display and cmd('systemctl','is-active','lightdm')=='active' else '待检查'))
+    print('USB     '+read('/sys/class/net/usb0/operstate')+'   '+next((read(p) for p in Path('/sys/class/udc').glob('*/state')),'?'))
+    try:state=json.loads(read(Path(os.environ['XDG_RUNTIME_DIR'])/'usb-display/receiver.state'))['state']
+    except (ValueError,KeyError):state='?'
+    print('副屏    '+state+'   '+cmd('systemctl','--user','is-active','usb-display-receiver'))
+    print('内存    可用 %d MiB' % (int(read('/proc/meminfo').split('MemAvailable:')[1].split()[0])//1024))
+    b=Path('/sys/class/power_supply/smb1360-battery')
+    try:print('电池    %s%%    %.1f °C   %+.0f mA'%(read(b/'capacity'),int(read(b/'temp'))/10,int(read(b/'current_now'))/1000))
+    except ValueError:print('电池    无数据')
+    print('通知    '+cmd('systemctl','--user','is-active','xfce4-notifyd'))
+if __name__=='__main__':
+    key=sys.argv[1] if len(sys.argv)>1 else 'doctor'
+    if key=='doctor':doctor()
+    elif key in ('start','stop','reconnect','open','theme','monitor','hide','usb'):
+        sp.run([sys.executable,str(Path.home()/'venus60/v2/tablet_control.py'),key],check=True)
+    elif key=='run' and len(sys.argv)==3:
+        args=json.loads(conf.read_text())[sys.argv[2]]
+        if not isinstance(args,list) or not args or not all(isinstance(a,str) for a in args):raise SystemExit('invalid shortcut')
+        sp.Popen(args,start_new_session=True,stdin=sp.DEVNULL,stdout=sp.DEVNULL,stderr=sp.DEVNULL)
+    else:raise SystemExit('ags-ctl doctor|start|stop|reconnect|open|theme|monitor|hide|usb|run NAME')

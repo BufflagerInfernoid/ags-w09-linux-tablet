@@ -20,9 +20,11 @@ px,py,wx,wy,mask=[c.c_int() for _ in range(5)]
 def streaming():
     for p in pathlib.Path('/proc').glob('[0-9]*/comm'):
         try:
-            if p.read_bytes().strip() in (b'view',b'view_fast'): return True
+            if p.read_bytes().strip() in (b'view',b'view_fast',b'view_sync'): return True
         except OSError: pass
     return False
+blocked=False
+flag=pathlib.Path("/run/user/10000/ags-panel")
 last=None
 alive=0
 while True:
@@ -31,6 +33,12 @@ while True:
         alive=time.monotonic()+.4
     if not x.XQueryPointer(d,r,*[c.byref(i) for i in (a,b,px,py,wx,wy,mask)]): break
     down=int(bool(mask.value&256))
+    if not down:blocked=False
+    elif not last and not blocked:
+        try: blocked=flag.read_text().strip()=="1"
+        except OSError: blocked=False
+        blocked=blocked or (px.value>=1210 and 80<=py.value<=145)
+    if blocked:down=0
     if down or last!=down or time.monotonic()-stamp>.5:
         print(down,px.value,py.value,flush=True)
         stamp=time.monotonic()

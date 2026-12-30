@@ -1,0 +1,13 @@
+[Unit]
+Description=AGS recover unset RTC via USB
+After=network.target
+[Service]
+ExecStart=/usr/sbin/python3 -I /usr/local/lib/ags-clock.py
+CapabilityBoundingSet=CAP_SYS_TIME CAP_NET_RAW
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+RestrictAddressFamilies=AF_INET
+[Install]
+WantedBy=multi-user.target

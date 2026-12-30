@@ -28,7 +28,9 @@ RUNTIME.mkdir(parents=True, exist_ok=True)
 
 PORT = 18944
 WINDOWS_IP = "172.16.42.2"
-VIEW = VENUS / "view_fast"
+VIEW = VENUS / "view_sync"
+if not VIEW.is_file():
+    VIEW = VENUS / "view_fast"
 if not VIEW.is_file():
     VIEW = VENUS / "view"
 STATE_PATH = RUNTIME / "receiver.state"
@@ -159,6 +161,8 @@ def stop_view(view):
 def pump(conn, view):
     """Forward socket -> view stdin with idle detection and prompt stop."""
     fd = view.stdin.fileno()
+    os.set_blocking(fd,False)
+    heartbeat=time.monotonic()
     started = time.monotonic()
     last = started
     got_data = False
@@ -168,9 +172,19 @@ def pump(conn, view):
         if rc is not None:
             log.info("view exited rc=%s", rc)
             break
-        ready, _, _ = select.select([conn], [], [], 0.5)
+        ready, _, _ = select.select([conn,view.stdout], [], [], 0.25)
         now = time.monotonic()
-        if ready:
+        if view.stdout in ready:
+            msg=view.stdout.readline().decode().strip().split()
+            if len(msg)==4:
+                heartbeat=now
+                inp,shown,skip,elapsed=map(int,msg)
+                write_state("streaming","副屏显示中",frames=shown,skipped=skip,packets=inp,
+                            elapsed=elapsed,bytes=total,pid=view.pid)
+        if VIEW.name=="view_sync" and now-heartbeat>4 and got_data:
+            log.warning("no swap heartbeat; restarting viewer")
+            return False
+        if conn in ready:
             try:
                 data = conn.recv(65536)
             except OSError as e:
@@ -182,6 +196,9 @@ def pump(conn, view):
             try:
                 off = 0
                 while off < len(data):
+                    if not select.select([],[fd],[],2)[1]:
+                        log.warning("decoder pipe blocked")
+                        return False
                     off += os.write(fd, data[off:])
             except (BrokenPipeError, OSError) as e:
                 log.info("view stdin closed: %s", e)
@@ -196,11 +213,21 @@ def pump(conn, view):
         elif now - last > 5:
             log.warning("video stalled for 5s; closing connection")
             break
-    log.info("pump ended: bytes=%d data=%s", total, got_data)
+    return got_data
 
 
-def handle_connection(conn, peer):
-    if peer[0] != WINDOWS_IP:
+def has_video(conn):
+    conn.settimeout(2)
+    try:
+        header=conn.recv(7,socket.MSG_PEEK)
+        return bool(header) and header.startswith(b"\x00")
+    except OSError:
+        return False
+
+
+def handle_connection(conn, peer, srv):
+    if peer[0] != WINDOWS_IP or not has_video(conn):
+        conn.close()
         log.warning("rejected connection from %r", peer)
         return
     log.info("accepted connection from %s", peer)
@@ -216,8 +243,25 @@ def handle_connection(conn, peer):
     view = None
     try:
         # Let the renderer catch up after a startup burst or desktop reconfiguration.
-        view = subprocess.Popen([str(VIEW), "0"], stdin=subprocess.PIPE, cwd=str(VENUS), env=ENV)
-        pump(conn, view)
+        env=ENV.copy()
+        if (RUNTIME/"trace").exists():env["AGS_TRACE"]="1"
+        swap="1" if (HERE/"vsync.enabled").exists() else "0"
+        view = subprocess.Popen([str(VIEW), swap], stdin=subprocess.PIPE,stdout=subprocess.PIPE,
+                                bufsize=0,cwd=str(VENUS),env=env)
+        while not STOP and pump(conn,view) and view.poll() is None:
+            conn.close()
+            write_state("holding","正在等待电脑恢复画面",pid=view.pid)
+            deadline=time.monotonic()+5
+            while time.monotonic()<deadline and not STOP:
+                try: conn,peer=srv.accept()
+                except socket.timeout:continue
+                if peer[0]!=WINDOWS_IP:
+                    conn.close()
+                    continue
+                if not has_video(conn):return
+                log.info("reusing viewer pid=%s",view.pid)
+                break
+            else:break
     except Exception:
         log.exception("error while streaming; will accept another connection")
     finally:
@@ -259,7 +303,7 @@ def main():
                 time.sleep(0.5)
                 continue
             try:
-                handle_connection(conn, peer)
+                handle_connection(conn, peer, srv)
             except Exception:
                 log.exception("connection handler failed")
                 try:

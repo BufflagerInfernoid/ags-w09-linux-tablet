@@ -62,8 +62,6 @@ def read_engine_state():
 def _ensure_remote():
     remote = (
         "export XDG_RUNTIME_DIR=/run/user/10000 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/10000/bus; "
-        "systemctl --user stop usb-display-receiver.service || exit 11; "
-        "rm -f /run/user/10000/usb-display/receiver.state; "
         "systemctl --user start usb-display-receiver.service || exit 11; "
         "i=0; while [ $i -lt 60 ]; do "
         "grep -q '\"state\": \"waiting\"' /run/user/10000/usb-display/receiver.state 2>/dev/null && exit 0; "
@@ -156,10 +154,10 @@ class Agent:
                 if cancel.is_set():
                     self._set("idle", "已取消")
                     return
-                STOP_FILE.unlink(missing_ok=True)
+                if STOP_FILE.exists(): STOP_FILE.replace(RUNTIME/"stop.previous")
                 out = open(LOGS / "engine.console.log", "ab", buffering=0)
                 try:
-                    proc = sp.Popen([str(PYTHON), str(ENGINE)], cwd=str(ROOT), stdout=out, stderr=sp.STDOUT, creationflags=CREATE_NO_WINDOW)
+                    proc = sp.Popen([str(PYTHON), str(ENGINE)], cwd=str(ROOT), stdout=out, stderr=sp.STDOUT, creationflags=CREATE_NO_WINDOW, env=dict(os.environ, AGS_AGENT_PID=str(os.getpid())))
                 finally:
                     out.close()
                 self.proc = proc
@@ -186,6 +184,8 @@ class Agent:
             try:
                 import win32_display as wd
                 if wd.PENDING.exists():
+                    import display_session
+                    display_session.park()
                     log.warning("engine exited with pending display snapshot; restoring")
                     if not wd.recover_pending() or wd.PENDING.exists():
                         self._set("error", "显示布局恢复失败，请再次启动 USB 副屏重试")
@@ -270,7 +270,13 @@ class Handler(BaseHTTPRequestHandler):
         if not self._allowed():
             self._deny(); return
         path = self.path.split("?", 1)[0]
-        if path == "/status":
+        if path == "/clock":
+            self._json(200,{"utc":int(time.time())})
+            return
+        if path == "/metrics":
+            from host_metrics import metrics
+            self._json(200,metrics())
+        elif path == "/status":
             self._json(200, AGENT.status())
         else:
             self._json(404, {"ok": False, "error": "use GET /status, POST /start, POST /stop, POST /toggle"})
@@ -285,7 +291,26 @@ class Handler(BaseHTTPRequestHandler):
             if n:
                 self.rfile.read(n)
             path = self.path.split("?", 1)[0]
-            if path == "/start":
+            if path.startswith("/action/"):
+                if self.headers.get("X-AGS-Action")!="1":
+                    self._deny()
+                    return
+                from host_actions import invoke
+                try:
+                    invoke(path.split("/")[-1])
+                except (ValueError,OSError) as error:
+                    self._json(400,{"ok":False,"message":str(error)})
+                else:
+                    self._json(200,{"ok":True,"message":"已发送"})
+            elif path=="/reconnect":
+                proc=AGENT.proc
+                if proc and proc.poll() is None:
+                    import psutil
+                    for child in psutil.Process(proc.pid).children():
+                        if child.name().lower()=="ffmpeg.exe":
+                            child.terminate()
+                self._json(202,AGENT.status())
+            elif path == "/start":
                 self._json(202, AGENT.start())
             elif path == "/stop":
                 self._json(202, AGENT.stop())
@@ -300,6 +325,20 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(500, {"ok": False, "error": "internal agent error"})
             except Exception:
                 pass
+
+
+def hotkey():
+    import ctypes as c
+    from ctypes import wintypes
+    user=c.windll.user32
+    if not user.RegisterHotKey(None,0x4129,0x4003,0x78):
+        log.warning("Ctrl+Alt+F9 unavailable")
+        return
+    msg=wintypes.MSG()
+    while user.GetMessageW(c.byref(msg),None,0,0)>0:
+        if msg.message==0x312:
+            if AGENT.status()["state"] in ("idle","error"):AGENT.start()
+            else:AGENT.stop()
 
 
 def main():
@@ -320,6 +359,12 @@ def main():
         log.exception("cannot bind agent port %s (is another agent running?)", port)
         return 1
     httpd.daemon_threads = True
+    threading.Thread(target=hotkey,daemon=True).start()
+    try:
+        import display_session
+        display_session.park()
+    except Exception:
+        log.exception("idle layout")
     log.info("agent listening on 0.0.0.0:%s", port)
     try:
         httpd.serve_forever(poll_interval=0.5)

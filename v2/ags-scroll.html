@@ -1,0 +1,15 @@
+<!doctype html><meta charset=utf-8><title>AGS bench</title>
+<style>body{background:#122336;color:#f1f5ff;font:22px sans-serif}article{padding:20px;margin:12px;background:#253a50;border-radius:18px}</style>
+<script type=module>
+for(let i=0;i<150;i++){let a=document.createElement('article');a.textContent='平板滚动测试    '+i+'    1280 × 800    USB';document.body.append(a)}
+let first,prev,s=[];
+function step(t){
+ first??=t;
+ if(prev&&t-first>500)s.push(t-prev);
+ prev=t;
+ scrollTo(0,Math.floor((t-first)*.7));
+ if(t-first<6500)requestAnimationFrame(step);
+ else {s.sort((a,b)=>a-b);document.title='AGS result '+JSON.stringify({n:s.length,p50:s[Math.floor(s.length*.5)],p95:s[Math.floor(s.length*.95)],p99:s[Math.floor(s.length*.99)],paint:performance.getEntriesByType('paint').map(e=>e.startTime)})}
+}
+requestAnimationFrame(step)
+</script>

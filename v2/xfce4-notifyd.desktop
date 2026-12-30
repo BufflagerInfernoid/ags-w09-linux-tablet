@@ -1,0 +1,6 @@
+[Desktop Entry]
+Type=Application
+Name=XFCE Notifications
+Exec=systemctl --user start xfce4-notifyd.service
+OnlyShowIn=XFCE;
+Terminal=false

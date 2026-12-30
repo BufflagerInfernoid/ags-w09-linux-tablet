@@ -1,8 +1,22 @@
 # USB 副屏 v2 — 常驻接收、双端一键启动与稳定性改造
 
+## 2026-12-28 部署增量
+
+适用于已有 Nura XFCE、USB NCM、Venus 解码环境及 Windows MTT 驱动的 AGS-W09。下方早期记录中的独立启动器仍可用于排错。
+
+- **Windows**　保持 v2 中的 Python 模块在同一目录，使用支持 ddagrab、gfxcapture 和 NVENC 的 FFmpeg。代理使用 psutil。运行 usb_display_ctl.py，点击连接才启用虚拟屏。Ctrl+Alt+F9 可以切换。采集停滞时按 MTT 的 HMONITOR 回退到 WGC，在虚拟屏右下角刷新一个像素以维持静态画面的帧流。触控默认关闭。
+- **平板**　把 v2 目录部署到 ~/venus60/v2，按下方编译命令生成 ~/venus60/view_sync，再启动 linux/usb-display-receiver.service 用户服务。默认关闭垂直同步。控制中心使用 GTK 3、PyGObject、Cairo、PangoCairo、xdotool、xprop 和 Onboard。路径按 /home/user、UID 10000、DISPLAY=:0 配置。
+- **桌面**　将 ags-control.desktop、ags-usb.desktop 作为可执行桌面入口。XFCE 自动启动命令为 `python3 /home/user/venus60/v2/tablet_control.py background`，只运行一个实例。将 ags-ctl 安装到 ~/.local/bin 并赋予执行权限，首次把 ags-shortcuts.json 复制到 ~/.config。运行 `~/.local/bin/ags-ctl doctor` 可检查触摸、旋转、USB、接收服务和电池。tablet_skin.py 会改变桌面和浏览器偏好，使用前查看源码及备份位置。
+- **监看**　控制中心 → 电脑监看，或运行 `~/.local/bin/ags-ctl monitor`。每两秒通过 USB 读取一次电脑指标。点顶部切换 1 或 5 分钟，左上角返回并停止请求。曲线只显示已有样本。内存占用达到 90% 时提示偏高。
+- **本机配置**　如需 PhoneBox，在 Windows 的 runtime/host-actions.json 中将 phonebox 映射到本机 .lnk 或 .exe 的绝对路径。请勿提交个人路径。代理仅接受本机和指定 USB 地址，建议用防火墙限制到 USB 网卡。不要向公网开放控制接口。
+- **按需安装**　ags-clock.py 与 ags-clock.service 用于异常时钟恢复。49-ags-wifi.rules 授予 user 切换 Wi-Fi 权限。ags-notify.conf 是用户级 xfce4-notifyd.service 的 drop-in，配套 xfce4-notifyd.desktop 用于 XFCE 自启。安装前检查服务路径及授权范围。
+- **验收限制**　probe_latency.py 是开发测试工具，要求已有 1280×800 横屏虚拟显示，独占编码器，move 模式会临时改变布局。软件测量不含实际面板响应。独占游戏切换、实体闪烁及长期充电稳定性仍待验证。详见[交接记录](../docs/交接-20261228.md)。
+
+## 早期测试和基础安装
+
 > 已实测 Windows 副屏从下方移动到左侧再移回，均自动重连。下方为早期测试记录。
 > 验收停下的直接原因：第一次 `/start` 时 Windows 已在锁屏界面，DDAGrab 不出帧（详见文末）。
-> v1 的 60fps 性能成绩仍见 [../docs/60fps-test-record.md](../docs/60fps-test-record.md)；v2 没有改 `view.c` 的 Venus 硬解/显示路径。
+> v1 的 60fps 性能成绩仍见 [../docs/60fps-test-record.md](../docs/60fps-test-record.md)；当前查看器源码见 `view_fast.c`。
 
 ![平板端 USB 副屏启动器：已连接电脑端](../docs/v2-tablet-launcher.png)
 
@@ -15,7 +29,7 @@ v1 的 `usb-live.py` / `live.py` 是开发时一次性脚本：先 SSH 起接收
   平板点桌面「USB 副屏」→ 经 USB 网直连 Windows agent → 同样启动。不需要另一端确认。
 - **平板端有启动器**：XFCE 桌面与应用程序菜单里的「USB 副屏」，GTK 3 小窗，打开即自动请求开启，显示状态，并可点关闭。
 - **平板接收常驻**：systemd 用户服务 `usb-display-receiver.service` 一直 `waiting`，可反复接受连接；不是一次性脚本。
-- **断开能重连**：编码器 stall / 退出后自动重试（最长 60 秒窗口 / 90 次，指数退避），接收端继续 accept。
+- **断开能重连**：编码器 stall / 退出后自动重试（连续失败超过 14 秒或尝试超过 24 次时停止，另计进程退出等待），接收端继续 accept。
 - **显示布局** Windows 已启用 1280×800@60 的 MTT 副屏时沿用当前位置。移动后重新匹配输出并重连，退出保留新位置。只有临时启用副屏或调整分辨率时才保存并还原原始快照。
 - **采集与延迟** 按 MTT 设备名匹配 DXGI 输出，仅使用默认适配器上的扩展副屏。NVENC 关闭前瞻和输出排队，TCP 立即发送，接收端关闭垂直同步以追上积压帧，可能出现撕裂。
 - **不误伤功耗/显示**：投屏期间 `timeBeginPeriod(1)` 与 `SetThreadExecutionState(ES_DISPLAY_REQUIRED|ES_SYSTEM_REQUIRED|ES_CONTINUOUS)`，结束后清除。
@@ -111,8 +125,8 @@ Windows 桌面「USB 副屏」 / USB-Display.cmd
 
 电脑控制窗勾选「平板触控」后，通过 USB SSH 读取当前 X11 指针并映射至 MTT 副屏。默认关闭。单指点击和拖动会移动电脑鼠标，不提供多点手势。断开或关闭窗口后需要重新开启。
 
-接收服务优先使用 ~/venus60/view_fast，缺失时使用 view。快版开启 AV_CODEC_FLAG_LOW_DELAY。将 view_fast.c 放到平板 ~/venus60，在原有隔离构建环境中运行以下命令。
+接收服务依次检查 ~/venus60/view_sync、view_fast 和 view。快版开启 AV_CODEC_FLAG_LOW_DELAY。将 view_fast.c 放到平板 ~/venus60，在原有隔离构建环境中运行以下命令。
 
-    gcc -O2 -Inative -Iheaders/usr/include view_fast.c -o view_fast -Lnative/libavcodec -Lnative/libavutil -lavcodec -lavutil -l:libSDL2-2.0.so.0 -l:libEGL.so.1 -l:libGLESv2.so.2
+    gcc -O2 -Inative -Iheaders/usr/include view_fast.c -o view_sync -Lnative/libavcodec -Lnative/libavutil -lavcodec -lavutil -l:libSDL2-2.0.so.0 -l:libEGL.so.1 -l:libGLESv2.so.2
 
 实机 60 秒测试共采样 467 次。通过 USB SSH 读取 X11 测试图案的帧号，启动 6 秒后各 6 秒窗口中位数为 62–63 毫秒。此值不包含液晶响应时间。

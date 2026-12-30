@@ -105,8 +105,8 @@ def run_gui():
 
     root = tk.Tk()
     root.title("USB 副屏")
-    root.geometry("510x355")
-    root.minsize(510, 355)
+    root.geometry("535x425")
+    root.minsize(535, 425)
     root.configure(bg="#f3f4f6")
     try:
         import tkinter.font as tkfont
@@ -119,6 +119,22 @@ def run_gui():
     frm.pack(fill="both", expand=True)
     heading = tk.Label(frm, text="USB 副屏", font=("Microsoft YaHei UI", 17, "bold"), bg="#f3f4f6", fg="#111827", anchor="w")
     heading.pack(fill="x")
+    compact=tk.Toplevel(root)
+    compact.withdraw()
+    compact.attributes("-topmost",True)
+    compact.overrideredirect(True)
+    compact.geometry(f"186x54+{root.winfo_screenwidth()-206}+80")
+    def floating():
+        root.withdraw()
+        compact.deiconify()
+    def expand():
+        compact.withdraw()
+        root.deiconify()
+    mini=tk.Button(compact,text="USB 副屏",command=lambda:on_button(),
+                   fg="white",bg="#1d4ed8",relief="flat",font=("Microsoft YaHei UI",10))
+    mini.pack(side="left",expand=True,fill="both")
+    tk.Button(compact,text="展开",command=expand,relief="flat").pack(side="right",fill="y")
+    tk.Button(frm,text="悬浮",command=floating,relief="flat",bg="#dbeafe").place(relx=.86,y=0,anchor="ne")
     dot = tk.Label(frm, text="●", font=("Microsoft YaHei UI", 11), bg="#f3f4f6", fg="#9ca3af")
     dot.place(relx=1.0, rely=0.0, anchor="ne")
     status = tk.Label(frm, text="正在连接…", font=("Microsoft YaHei UI", 12), bg="#f3f4f6", fg="#1f2937",
@@ -152,6 +168,19 @@ def run_gui():
     toggle.pack(side="left")
     touch_status = tk.Label(row, text="已关闭", bg="#f3f4f6", fg="#475569")
     touch_status.pack(side="left", padx=12)
+    profiles={"省电 5M":"eco","均衡 8M":"balanced","清晰 10M":"fine","高画质 12M":"max"}
+    quality=ROOT/"runtime"/"quality.txt"
+    code=quality.read_text().strip() if quality.exists() else "balanced"
+    selected=tk.StringVar(value=next((x for x,y in profiles.items() if y==code),"均衡 8M"))
+    bar=tk.Frame(frm,bg="#f3f4f6")
+    bar.pack(fill="x",pady=5)
+    tk.Label(bar,text="画质",bg="#f3f4f6").pack(side="left")
+    def change(label):
+        quality.write_text(profiles[label],encoding="ascii")
+        if ui["state"]=="running":
+            api("/reconnect","POST")
+    tk.OptionMenu(bar,selected,*profiles,command=change).pack(side="left")
+    tk.Label(bar,text="Ctrl + Alt + F9  开关副屏",bg="#f3f4f6",fg="#475569").pack(side="right")
     btn = tk.Button(frm, text="请稍候…", font=("Microsoft YaHei UI", 10), width=16, height=2, relief="flat",
                     bg="#2563eb", fg="white", activebackground="#1d4ed8", activeforeground="white",
                     command=lambda: on_button())
@@ -178,6 +207,8 @@ def run_gui():
             touch_status.configure(text=bridge.status)
             if not bridge.thread.is_alive():
                 enabled.set(False)
+        mini.configure(text="断开副屏" if stt in ("running","reconnecting") else "连接副屏" if stt in ("idle","error") else "处理中",
+                       bg=color_for(stt))
         dot.configure(fg=color_for(stt))
         root.title("USB 副屏 · " + ("已开启" if stt == "running" else "已断开" if stt == "idle" else "处理中" if stt in ("starting", "reconnecting", "stopping") else "错误"))
         if stt == "running":
@@ -205,7 +236,7 @@ def run_gui():
             status.configure(text="副屏未开启", fg="#374151")
             detail.configure(text=msg)
             btn.configure(text="开启副屏", state="normal", bg="#2563eb", activebackground="#1d4ed8")
-        if ui["stop_after"] and stt in ("idle",):
+        if ui["stop_after"] and stt in ("idle",) and not compact.winfo_viewable():
             root.after(150, root.destroy)
 
     def poll():
@@ -275,7 +306,7 @@ def run_gui():
             do_start()
         elif s in ("running", "starting", "reconnecting"):
             ui["busy"] = True
-            ui["stop_after"] = True
+            ui["stop_after"] = not compact.winfo_viewable()
             btn.configure(state="disabled", text="正在关闭…")
             try:
                 api("/stop", "POST")
@@ -287,7 +318,7 @@ def run_gui():
         disable_touch()
         s = ui["state"]
         if s in ("running", "starting", "reconnecting", "stopping"):
-            if not messagebox.askyesno("USB 副屏", "要断开副屏、恢复电脑原来的显示布局并退出吗？"):
+            if not messagebox.askyesno("USB 副屏", "要断开平板并收起虚拟副屏吗？"):
                 return
             try:
                 api("/stop", "POST")

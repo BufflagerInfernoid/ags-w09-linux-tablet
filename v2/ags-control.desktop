@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=控制中心
+Exec=/usr/sbin/python3 /home/user/venus60/v2/tablet_control.py
+Icon=/home/user/venus60/v2/ags-control.svg
+Terminal=false
+Categories=Settings;

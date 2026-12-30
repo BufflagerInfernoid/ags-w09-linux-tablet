@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=USB 副屏
+Exec=/usr/sbin/python3 /home/user/venus60/v2/tablet_control.py usb
+Icon=video-display
+Terminal=false
+Categories=Utility;System;
+StartupNotify=false

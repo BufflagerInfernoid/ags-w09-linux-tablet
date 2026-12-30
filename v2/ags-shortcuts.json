@@ -1,0 +1,16 @@
+{
+  "文件管理": [
+    "thunar"
+  ],
+  "终端": [
+    "xfce4-terminal",
+    "--maximize"
+  ],
+  "浏览器": [
+    "python3",
+    "/home/user/venus60/v2/ags-browser.py"
+  ],
+  "系统设置": [
+    "xfce4-settings-manager"
+  ]
+}

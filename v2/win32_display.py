@@ -156,7 +156,8 @@ def save_pending(snap):
 
 
 def clear_pending():
-    PENDING.unlink(missing_ok=True)
+    if PENDING.exists():
+        PENDING.replace(RUNTIME / "last_restored.json")
 
 
 def restore_snapshot(snap):
