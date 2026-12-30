@@ -14,8 +14,11 @@ import win32_display as wd
 # (cyttsp5) emit RawTouchBegin/Update/End rather than RawButton, and pure MT
 # devices have no BTN_LEFT (so mask&256 stays 0). Track touch IDs + left button.
 # Query pointer coords only once per pending batch, keeping idle CPU near zero.
-SOURCE = """
-import ctypes as c, time, pathlib, select
+SOURCE = r"""
+import ctypes as c, time, pathlib, select, subprocess as sp, re, os
+
+os.environ.setdefault("DISPLAY", ":0")
+os.environ.setdefault("XAUTHORITY", "/home/user/.Xauthority")
 
 x = c.CDLL("libX11.so.6")
 xi = c.CDLL("libXi.so.6")
@@ -24,6 +27,10 @@ x.XOpenDisplay.restype = c.c_void_p
 x.XOpenDisplay.argtypes = [c.c_char_p]
 x.XDefaultRootWindow.restype = c.c_ulong
 x.XDefaultRootWindow.argtypes = [c.c_void_p]
+x.XDisplayWidth.restype = c.c_int
+x.XDisplayWidth.argtypes = [c.c_void_p, c.c_int]
+x.XDisplayHeight.restype = c.c_int
+x.XDisplayHeight.argtypes = [c.c_void_p, c.c_int]
 x.XConnectionNumber.argtypes = [c.c_void_p]
 x.XPending.argtypes = [c.c_void_p]
 x.XNextEvent.argtypes = [c.c_void_p, c.c_void_p]
@@ -59,8 +66,11 @@ if xi.XIQueryVersion(d, c.byref(major), c.byref(minor)) != 0:
     raise SystemExit(1)
 
 XI_RawButtonPress, XI_RawButtonRelease, XI_RawMotion = 15, 16, 17
-XI_RawTouchBegin, XI_RawTouchUpdate, XI_RawTouchEnd = 18, 19, 20
-RAW_EVENTS = (15, 16, 17, 18, 19, 20)
+# From X11/extensions/XI2.h: 18/19/20 are non-raw XI_TouchBegin/Update/End
+# (delivered to touch-owning windows, not root selection); raw touch on root
+# with XIAllMasterDevices is 22/23/24 (XIRawEvent layout).
+XI_RawTouchBegin, XI_RawTouchUpdate, XI_RawTouchEnd = 22, 23, 24
+RAW_EVENTS = (15, 16, 17, 22, 23, 24)
 mask = (c.c_ubyte * 4)()
 for t in RAW_EVENTS:
     mask[t >> 3] |= (1 << (t & 7))
@@ -68,6 +78,96 @@ em = XIEventMask(1, 4, c.cast(mask, c.POINTER(c.c_ubyte)))  # XIAllMasterDevices
 if xi.XISelectEvents(d, r, c.byref(em), 1) != 0:
     raise SystemExit(1)
 x.XSync(d, 0)
+
+SW = x.XDisplayWidth(d, 0)
+SH = x.XDisplayHeight(d, 0)
+
+
+def touch_calibration():
+    # Read cyttsp5 axis ranges (0..65535) and Coordinate Transformation Matrix
+    # for diagnostics. RawTouch valuators are already screen-aligned: Xorg's
+    # libinput/driver applies the rotation before emitting XI_RawTouchBegin,
+    # so applying the CTM again rotates the touch 90 degrees.
+    try:
+        long_info = sp.check_output(["xinput", "list", "--long"], text=True, timeout=3)
+        props = sp.check_output(["xinput", "list-props", "cyttsp5"], text=True, timeout=3)
+    except Exception:
+        return None
+    m = re.search(r"Coordinate Transformation Matrix \([^)]*\):\s*([-\d.,\s]+)", props)
+    if not m:
+        return None
+    try:
+        ctm = [float(v) for v in m.group(1).split(",")]
+    except ValueError:
+        return None
+    if len(ctm) != 9:
+        return None
+    block = long_info.split("cyttsp5", 1)[-1]
+    ranges = re.findall(r"Range:\s*(-?[\d.]+)\s*-\s*(-?[\d.]+)", block)
+    if len(ranges) < 2:
+        return None
+    try:
+        xmin, xmax = map(float, ranges[0])
+        ymin, ymax = map(float, ranges[1])
+    except ValueError:
+        return None
+    if xmax <= xmin or ymax <= ymin:
+        return None
+    return xmin, xmax, ymin, ymax, ctm[:6]
+
+
+CAL = touch_calibration()
+DBG = pathlib.Path("/home/user/venus60/logs/touch-source.log")
+def dbg_line(msg):
+    try:
+        DBG.parent.mkdir(parents=True, exist_ok=True)
+        if DBG.exists() and DBG.stat().st_size > 65536:
+            DBG.write_text("")
+        with DBG.open("a", encoding="utf-8") as f:
+            f.write(f"{time.strftime('%H:%M:%S')} {msg}\n")
+    except OSError:
+        pass
+
+
+dbg_line(f"start screen={SW}x{SH} cal={CAL} mask={RAW_EVENTS}")
+
+
+def raw_xy(ck):
+    # XIValuatorState of XIRawEvent on LP64: mask_len +64, mask +72, values +80.
+    base = ck.data
+    if not base:
+        return None
+    mlen = c.c_int.from_address(base + 64).value
+    mask_p = c.c_void_p.from_address(base + 72).value
+    vals_p = c.c_void_p.from_address(base + 80).value
+    if mlen <= 0 or mlen > 64 or not mask_p or not vals_p:
+        return None
+    found = {}
+    idx = 0
+    for bit in range(mlen * 8):
+        if c.c_ubyte.from_address(mask_p + (bit >> 3)).value & (1 << (bit & 7)):
+            if bit <= 32:
+                try:
+                    found[bit] = c.c_double.from_address(vals_p + 8 * idx).value
+                except (OSError, ValueError):
+                    return None
+            idx += 1
+    if 0 in found and 1 in found:
+        return found[0], found[1]
+    return None
+
+
+def to_screen(vx, vy):
+    # RawTouch valuators already follow the rotated 1280x800 screen axes.
+    if CAL:
+        xmin, xmax, ymin, ymax, _ctm = CAL
+        xn = (vx - xmin) / (xmax - xmin)
+        yn = (vy - ymin) / (ymax - ymin)
+        sx, sy = xn * SW, yn * SH
+    else:
+        sx, sy = vx, vy
+    return int(max(0, min(SW - 1, round(sx)))), int(max(0, min(SH - 1, round(sy))))
+
 
 evbuf = (c.c_long * 24)()
 evp = c.cast(evbuf, c.c_void_p)
@@ -109,6 +209,7 @@ while True:
     if x.XPending(d) == 0:
         select.select([fd], [], [], .05)
     have = False
+    touch_xy = False
     budget = 512
     while x.XPending(d) and budget > 0:
         budget -= 1
@@ -116,24 +217,38 @@ while True:
         ck = c.cast(evp, c.POINTER(XGenericEventCookie)).contents
         et = -1
         det = -1
+        rxy = None
         if ck.type == 35 and ck.extension == op.value and x.XGetEventData(d, evp):
             et = ck.evtype
             det = detail_of(ck)
+            if et in (22, 23):
+                rxy = raw_xy(ck)
             x.XFreeEventData(d, evp)
-        if et in (18, 19):
+        if et > 0 and et not in (15, 16, 17, 22, 23, 24):
+            dbg_line(f"other et={et} det={det}")
+        if et in (22, 23):
             if det >= 0:
                 touches.add(det)
+            if rxy:
+                px, py = to_screen(*rxy)
+                touch_xy = True
+                dbg_line(f"touch et={et} det={det} raw={rxy[0]:.1f},{rxy[1]:.1f} -> {px},{py} "
+                         f"ptr={qx.value},{qy.value}")
             have = True
-        elif et == 20:
+        elif et == 24:
+            dbg_line(f"end et={et} det={det} touches_before={sorted(touches)}")
             touches.discard(det)
+            dbg_line(f"end touches_after={sorted(touches)} btn={left_button}")
             have = True
         elif et == 15:
             if det == 1:
                 left_button = True
+            dbg_line(f"btn et=15 det={det} touches={sorted(touches)} btn={left_button}")
             have = True
         elif et == 16:
             if det == 1:
                 left_button = False
+            dbg_line(f"btn et=16 det={det} touches={sorted(touches)} btn={left_button}")
             have = True
         elif et == 17:
             have = True
@@ -143,7 +258,7 @@ while True:
             print(out, px, py, flush=True)
             stamp = now
         continue
-    if x.XQueryPointer(d, r, *qrefs):
+    if not touch_xy and x.XQueryPointer(d, r, *qrefs):
         px = max(0, min(1279, qx.value))
         py = max(0, min(799, qy.value))
     down = 1 if (touches or left_button) else 0
@@ -159,11 +274,13 @@ while True:
     out = 0 if blocked else down
     cur = (out, px, py)
     if emitted is None or out != emitted[0] or (down and (px, py) != (emitted[1], emitted[2])) or now - stamp > .5:
+        dbg_line(f"emit out={out} px={px} py={py} touches={sorted(touches)} btn={left_button} blocked={blocked}")
         print(out, px, py, flush=True)
         stamp = now
         emitted = cur
 """
-SSH=["wsl.exe","-d","Ubuntu-24.04","-u","builder","--","ssh","-o","BatchMode=yes","-o","ConnectTimeout=4","-o","StrictHostKeyChecking=yes","-o","UserKnownHostsFile=/home/builder/.ssh/known_hosts_usb","-i","/home/builder/.ssh/id_ed25519","user@172.16.42.1"]
+from ags_ssh import ssh_base
+SSH=ssh_base()
 SSH[-1:-1]=["-o","ServerAliveInterval=2","-o","ServerAliveCountMax=2"]
 SSH.append("python3 -u -c \"import base64;exec(base64.b64decode('"+base64.b64encode(SOURCE.encode()).decode()+"'))\"")
 
@@ -314,9 +431,10 @@ class Bridge:
                     self.session()
                 except Exception as exc:
                     self.log_error(exc)
-                    self.status="触控连接中断 · 重连中"
+                    self.status=f"触控连接中断 · {type(exc).__name__}: {str(exc)[:48]}"
                 if self.cancel.is_set():break
-                self.status="触控连接中断 · 重连中"
+                if not self.status.startswith("触控连接中断"):
+                    self.status="触控连接中断 · 重连中"
                 self.cancel.wait(1.0)
         finally:
             c.windll.winmm.timeEndPeriod(1)

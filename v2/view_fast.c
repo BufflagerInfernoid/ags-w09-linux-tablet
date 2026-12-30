@@ -38,7 +38,7 @@ glBindAttribLocation(prog,0,"a");glLinkProgram(prog);glUseProgram(prog);check(!g
 float v[]={-1,-1,1,-1,-1,1,1,1};glVertexAttribPointer(0,2,GL_FLOAT,0,0,v);glEnableVertexAttribArray(0);
 GLuint tex;glGenTextures(1,&tex);glBindTexture(GL_TEXTURE_EXTERNAL_OES,tex);
 glTexParameteri(GL_TEXTURE_EXTERNAL_OES,GL_TEXTURE_MIN_FILTER,GL_LINEAR);
-#define IN_CHUNK 32768
+#define IN_CHUNK 16384
 uint8_t buf[IN_CHUNK+AV_INPUT_BUFFER_PADDING_SIZE];int n,count=0,in=0;Uint64 start=0,last_hb=SDL_GetTicks64();
 FILE *trace=getenv("AGS_TRACE")?fopen("/run/user/10000/usb-display/frames.txt","a"):NULL;
 int skip=0,decoded=0,ema_bytes=0;
@@ -55,7 +55,7 @@ if(!start)start=now;
 int pipe_bytes=0;ioctl(0,FIONREAD,&pipe_bytes);
 ema_bytes=(ema_bytes*3+pipe_bytes)/4;
 // Skip display only on sustained backlog (EMA), ignoring transient TCP chunk bursts.
-if(ema_bytes>48000){
+if(ema_bytes>45000){
     ++skip;av_frame_unref(f);
     if(now-last_hb>=500){last_hb=now;printf("%d %d %d %lu\n",in,count,skip,(unsigned long)(now-start));fflush(stdout);}
     continue;

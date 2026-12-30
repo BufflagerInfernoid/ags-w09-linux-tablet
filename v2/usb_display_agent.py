@@ -30,7 +30,7 @@ LOGS.mkdir(exist_ok=True)
 ENGINE = ROOT / "usb_display_engine.py"
 ENGINE_STATE = RUNTIME / "engine_state.json"
 STOP_FILE = RUNTIME / "stop.request"
-WSL = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "wsl.exe"
+from ags_ssh import ssh_base
 PYTHON = Path(sys.executable)
 if PYTHON.name.lower() == "pythonw.exe" and PYTHON.with_name("python.exe").exists():
     PYTHON = PYTHON.with_name("python.exe")
@@ -68,18 +68,17 @@ def _ensure_remote():
         "i=$((i+1)); sleep 0.25; done; "
         "echo RECEIVER_TIMEOUT >&2; cat /run/user/10000/usb-display/receiver.state >&2; exit 12"
     )
-    ssh = [
-        str(WSL), "-d", "Ubuntu-24.04", "-u", "builder", "--exec", "ssh",
-        "-o", "BatchMode=yes", "-o", "ConnectTimeout=4",
-        "-o", "StrictHostKeyChecking=yes", "-o", "UserKnownHostsFile=/home/builder/.ssh/known_hosts_usb",
-        "user@172.16.42.1", remote,
-    ]
-    log.info("ensuring tablet receiver over USB SSH link")
+    try:
+        ssh = ssh_base() + [remote]
+    except Exception as e:
+        log.exception("native SSH unavailable")
+        return False, f"无法准备原生 SSH 连接: {e}"
+    log.info("ensuring tablet receiver over native OpenSSH USB link")
     try:
         cp = sp.run(ssh, stdout=sp.PIPE, stderr=sp.PIPE, timeout=35, creationflags=CREATE_NO_WINDOW)
     except Exception as e:
         log.exception("ensure receiver subprocess failed")
-        return False, f"调用 WSL/SSH 失败: {e}"
+        return False, f"调用原生 OpenSSH 失败: {e}"
     out = cp.stdout.decode("utf-8", "replace").strip()
     err = cp.stderr.decode("utf-8", "replace").strip()
     log.info("ensure rc=%s out=%r err=%r", cp.returncode, out[-500:], err[-500:])

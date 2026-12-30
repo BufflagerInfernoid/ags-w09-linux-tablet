@@ -97,9 +97,18 @@ def window():
 
 
 def any_firefox_window():
+    """Any usable visible Firefox window, including dialogs; ignore tiny hidden ones."""
     result = run(["xdotool", "search", "--onlyvisible", "--class", "^firefox$"])
-    if result and result.stdout.split():
-        return result.stdout.split()[-1]
+    if not result:
+        return None
+    for wid in reversed(result.stdout.split()):
+        size = geometry(wid)
+        try:
+            w, h = int(size.get("WIDTH", 0)), int(size.get("HEIGHT", 0))
+        except ValueError:
+            continue
+        if w >= 200 and h >= 120:
+            return wid
     return None
 
 
@@ -138,12 +147,35 @@ def active_id():
     return int(m.group(1), 16) if m else None
 
 
+def viewer_windows():
+    r = run(["xdotool", "search", "--onlyvisible", "--class", "^view_sync$"])
+    return r.stdout.split() if r and r.returncode == 0 else []
+
+
+def wm_state(wid):
+    r = run(["xprop", "-id", wid, "_NET_WM_STATE"])
+    return r.stdout if r and r.returncode == 0 else ""
+
+
 def set_viewer_fullscreen(on):
     # view_sync is still streaming even when unfullscreened; removing FULLSCREEN
     # lets normal-layer local windows appear above it.
-    r = run(["xdotool", "search", "--onlyvisible", "--class", "^view_sync$"])
-    for vw in (r.stdout.split() if r and r.returncode == 0 else []):
+    for vw in viewer_windows():
         run(["xdotool", "windowstate", "--add" if on else "--remove", "FULLSCREEN", vw])
+
+
+def stacking_ok(wid):
+    r = run(["xprop", "-root", "_NET_CLIENT_LIST_STACKING"])
+    ids = [int(x, 16) for x in re.findall(r"0x[0-9a-fA-F]+", r.stdout if r else "")]
+    try:
+        target = int(wid)
+    except ValueError:
+        return False
+    if target not in ids:
+        return False
+    pos = ids.index(target)
+    return not any(ids.index(v) > pos and "_NET_WM_STATE_FULLSCREEN" in wm_state(str(v))
+                   for v in ids if v in [int(x) for x in viewer_windows()])
 
 
 def maximize_and_raise(wid):
@@ -155,12 +187,16 @@ def maximize_and_raise(wid):
 
 def activate(wid):
     set_viewer_fullscreen(False)
-    try:
-        LOCAL_FLAG.write_text(str(wid))
-    except OSError:
-        pass
     ensure_workarea()
     maximize_and_raise(wid)
+    # Write local-mode flag only after Firefox is in front, otherwise
+    # tablet_control.check_local_mode() may treat viewer/desktop as active and
+    # immediately restore fullscreen + delete the flag.
+    if active_id() == int(wid):
+        try:
+            LOCAL_FLAG.write_text(str(wid))
+        except OSError:
+            pass
     time.sleep(0.6)
     # Cold start focuses the URL bar, which can auto-show Onboard right after map.
     wa = workarea()
@@ -169,15 +205,21 @@ def activate(wid):
         maximize_and_raise(wid)
     time.sleep(0.4)
     ok = active_id() == int(wid)
-    if not ok:
-        run(["xdotool", "windowactivate", wid])
+    above = stacking_ok(wid)
+    if not ok or not above:
+        run(["xdotool", "windowraise", "windowactivate", wid])
+        for vw in viewer_windows():
+            if "_NET_WM_STATE_FULLSCREEN" in wm_state(vw):
+                run(["xdotool", "windowstate", "--remove", "FULLSCREEN", vw])
         time.sleep(0.4)
         ok = active_id() == int(wid)
+        above = stacking_ok(wid)
     size = geometry(wid)
     wa = workarea()
-    log(f"activate wid={wid} foreground={ok} size={size.get('WIDTH')}x{size.get('HEIGHT')} "
+    log(f"activate wid={wid} foreground={ok} above_viewer={above} "
+        f"size={size.get('WIDTH')}x{size.get('HEIGHT')} "
         f"pos={size.get('X')},{size.get('Y')} workarea={wa}")
-    return ok
+    return ok and above
 
 
 def profile_dirs():
@@ -309,6 +351,27 @@ def main():
                 return 1
             time.sleep(0.25)
 
+    was_fullscreen = [w for w in viewer_windows() if "_NET_WM_STATE_FULLSCREEN" in wm_state(w)]
+
+    def show_local():
+        # Immediate visible feedback on click: reveal local desktop instead of
+        # keeping the fullscreen secondary-display layer over the screen.
+        set_viewer_fullscreen(False)
+        r = run(["xdotool", "search", "--onlyvisible", "--class", "^xfdesktop$"])
+        for w in (r.stdout.split() if r and r.returncode == 0 else []):
+            run(["xdotool", "windowraise", "windowactivate", w])
+
+    def revert_local():
+        try:
+            LOCAL_FLAG.unlink()
+        except OSError:
+            pass
+        current = set(viewer_windows())
+        for w in was_fullscreen:
+            if w in current:
+                run(["xdotool", "windowstate", "--add", "FULLSCREEN", w])
+        log("reverted local mode after failed launch")
+
     try:
         wid = window()
         if wid:
@@ -316,22 +379,24 @@ def main():
             activate(wid)
             return 0
 
+        show_local()
         pids = firefox_pids()
         if pids:
             # Another launch is in progress or Firefox is showing a dialog.
             log(f"firefox processes alive {pids} but no main window yet; waiting")
-            for _ in range(60):
+            for _ in range(180):
                 time.sleep(0.25)
                 wid = window()
                 if wid:
                     activate(wid)
                     return 0
             anyw = any_firefox_window()
-            log(f"no main window after 15s; fallback dialog={anyw}")
+            log(f"no main window after 45s; fallback={anyw}")
             if anyw:
-                run(["xdotool", "windowactivate", anyw])
+                activate(anyw)
                 notify("Firefox 正在显示提示窗口", "已为你切换到现有 Firefox 窗口")
                 return 0
+            revert_local()
             notify("Firefox 启动较慢", "请稍后再点一次图标")
             return 1
 
@@ -347,6 +412,7 @@ def main():
                             start_new_session=True)
         except Exception as exc:
             log(f"Popen firefox failed: {exc}")
+            revert_local()
             notify("Firefox 启动失败", str(exc))
             return 1
         finally:
@@ -355,7 +421,7 @@ def main():
 
         last_exit = None
         exited_at = None
-        for _ in range(88):
+        for _ in range(180):
             time.sleep(0.25)
             wid = window()
             if wid:
@@ -375,7 +441,10 @@ def main():
         anyw = any_firefox_window()
         log(f"cold start FAILED rc={last_exit} after {time.monotonic()-start:.1f}s dialog={anyw}")
         if anyw:
-            run(["xdotool", "windowactivate", anyw])
+            activate(anyw)
+            notify("Firefox 正在显示提示窗口", "已为你切换到现有 Firefox 窗口")
+            return 0
+        revert_local()
         notify("Firefox 未能打开主窗口", "详情见 venus60/logs/browser.log")
         return 1
     finally:

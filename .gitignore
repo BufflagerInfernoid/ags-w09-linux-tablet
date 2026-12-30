@@ -1,0 +1,13 @@
+# Never commit SSH private keys or known_hosts
+*id_ed25519*
+*id_rsa*
+known_hosts*
+ags-ssh/
+*.key
+*.pem
+
+# Local runtime state and logs
+v2/runtime/
+v2/logs/
+__pycache__/
+*.pyc
