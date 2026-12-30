@@ -186,7 +186,7 @@ def pump(conn, view):
             return False
         if conn in ready:
             try:
-                data = conn.recv(65536)
+                data = conn.recv(16384)
             except OSError as e:
                 log.info("receive error: %s", e)
                 break
@@ -195,11 +195,23 @@ def pump(conn, view):
                 break
             try:
                 off = 0
+                blocked_since = None
                 while off < len(data):
-                    if not select.select([],[fd],[],2)[1]:
-                        log.warning("decoder pipe blocked")
+                    if STOP:
                         return False
-                    off += os.write(fd, data[off:])
+                    rc = view.poll()
+                    if rc is not None:
+                        log.info("view exited during write rc=%s", rc)
+                        return False
+                    if select.select([],[fd],[],0.5)[1]:
+                        off += os.write(fd, data[off:])
+                        blocked_since = None
+                        continue
+                    if blocked_since is None:
+                        blocked_since = time.monotonic()
+                    elif time.monotonic() - blocked_since > 1.5:
+                        log.warning("decoder pipe blocked for 1.5s")
+                        return False
             except (BrokenPipeError, OSError) as e:
                 log.info("view stdin closed: %s", e)
                 break

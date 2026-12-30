@@ -159,9 +159,11 @@ def start_encoder(ffmpeg, output_idx, wgc=False):
         "-probesize", "32", "-analyzeduration", "1", "-fpsprobesize", "0",
         "-f", "lavfi", "-i", source,
         "-fps_mode", "cfr", "-r", "60", "-c:v", "h264_nvenc",
-        "-preset", "p1", "-tune", "ull", "-profile:v", "baseline" if rate==5 else "high", "-bf", "0",
+        # Single-pass p2 + VBR cq20 and a wide VBV avoid rate-control quality pumping on
+        # dark high-contrast content; multipass fullres is never used (buffers live frames).
+        "-preset", "p2", "-tune", "ull", "-profile:v", "high", "-bf", "0",
         "-delay", "0", "-zerolatency", "1", "-rc-lookahead", "0",
-        "-g", "30", "-b:v", f"{rate}M", "-maxrate", f"{rate+2}M", "-bufsize", f"{rate*40}k",
+        "-g", "60", "-rc", "vbr", "-cq", "20", "-b:v", f"{rate}M", "-maxrate", f"{rate*2}M", "-bufsize", f"{rate*375}k",
         "-flush_packets", "1", "-f", "h264",
         "tcp://172.16.42.1:18944?timeout=6000000&tcp_nodelay=1&send_buffer_size=32768",
     ]

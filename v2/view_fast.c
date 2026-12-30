@@ -8,6 +8,7 @@
 #include <libavutil/hwcontext_drm.h>
 #include <libavutil/opt.h>
 #include <unistd.h>
+#include <sys/ioctl.h>
 #define check(x) if(!(x)){fprintf(stderr,"FAIL line %d %s egl=%x gl=%x\n",__LINE__,SDL_GetError(),eglGetError(),glGetError());exit(2);}
 static enum AVPixelFormat fmt(AVCodecContext*c,const enum AVPixelFormat*f){return AV_PIX_FMT_DRM_PRIME;}
 int main(int argc,char**argv){
@@ -22,7 +23,9 @@ SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION,2);
 SDL_Window*w=SDL_CreateWindow("Venus USB",0,0,1280,800,SDL_WINDOW_OPENGL|SDL_WINDOW_FULLSCREEN_DESKTOP);
 check(w && SDL_GL_CreateContext(w))
 SDL_ShowCursor(SDL_DISABLE); SDL_DisableScreenSaver();
-SDL_GL_SetSwapInterval(argc>1?atoi(argv[1]):1);
+int swap_req=argc>1?atoi(argv[1]):1;
+SDL_GL_SetSwapInterval(swap_req);
+fprintf(stderr,"swap interval req=%d actual=%d\n",swap_req,SDL_GL_GetSwapInterval());
 EGLDisplay e=eglGetCurrentDisplay();check(e)
 PFNEGLCREATEIMAGEKHRPROC create=(void*)eglGetProcAddress("eglCreateImageKHR");
 PFNEGLDESTROYIMAGEKHRPROC destroy=(void*)eglGetProcAddress("eglDestroyImageKHR");
@@ -35,10 +38,11 @@ glBindAttribLocation(prog,0,"a");glLinkProgram(prog);glUseProgram(prog);check(!g
 float v[]={-1,-1,1,-1,-1,1,1,1};glVertexAttribPointer(0,2,GL_FLOAT,0,0,v);glEnableVertexAttribArray(0);
 GLuint tex;glGenTextures(1,&tex);glBindTexture(GL_TEXTURE_EXTERNAL_OES,tex);
 glTexParameteri(GL_TEXTURE_EXTERNAL_OES,GL_TEXTURE_MIN_FILTER,GL_LINEAR);
-uint8_t buf[65536+AV_INPUT_BUFFER_PADDING_SIZE];int n,count=0,in=0;Uint64 start=0;
+#define IN_CHUNK 32768
+uint8_t buf[IN_CHUNK+AV_INPUT_BUFFER_PADDING_SIZE];int n,count=0,in=0;Uint64 start=0,last_hb=SDL_GetTicks64();
 FILE *trace=getenv("AGS_TRACE")?fopen("/run/user/10000/usb-display/frames.txt","a"):NULL;
-int skip=0,decoded=0; Uint64 base=0,prev=0,base_frame=0;
-do{n=read(0,buf,65536);Uint64 rx=SDL_GetPerformanceCounter();check(n>=0) memset(buf+n,0,AV_INPUT_BUFFER_PADDING_SIZE);
+int skip=0,decoded=0,ema_bytes=0;
+do{n=read(0,buf,IN_CHUNK);Uint64 rx=SDL_GetPerformanceCounter();check(n>=0) memset(buf+n,0,AV_INPUT_BUFFER_PADDING_SIZE);
 int left=n;do{
 int b=av_parser_parse2(p,c,&pkt->data,&pkt->size,buf+n-left,left,AV_NOPTS_VALUE,AV_NOPTS_VALUE,0);check(b>=0)left-=b;
 if(!pkt->size && n)continue;
@@ -47,11 +51,14 @@ int r=avcodec_send_packet(c,pkt->size?pkt:NULL);check(r>=0)
 while((r=avcodec_receive_frame(c,f))>=0){
 Uint64 now=SDL_GetTicks64(),done=SDL_GetPerformanceCounter();
 decoded++;
-if(!base || now-prev>150){base=now;base_frame=decoded;}
-prev=now;
-// Decode reference frames, but avoid queuing late frames for display.
-if(now>base+(decoded-base_frame)*1000/60+26 && skip<decoded && n && decoded%4){
-    ++skip;av_frame_unref(f);continue;
+if(!start)start=now;
+int pipe_bytes=0;ioctl(0,FIONREAD,&pipe_bytes);
+ema_bytes=(ema_bytes*3+pipe_bytes)/4;
+// Skip display only on sustained backlog (EMA), ignoring transient TCP chunk bursts.
+if(ema_bytes>48000){
+    ++skip;av_frame_unref(f);
+    if(now-last_hb>=500){last_hb=now;printf("%d %d %d %lu\n",in,count,skip,(unsigned long)(now-start));fflush(stdout);}
+    continue;
 }
 check(f->format==AV_PIX_FMT_DRM_PRIME)
 AVDRMFrameDescriptor*a=(void*)f->data[0]; AVDRMLayerDescriptor*l=&a->layers[0];
@@ -68,8 +75,9 @@ if(trace)fprintf(trace,"%d %d %llu %llu %llu %llu\n",decoded,skip,
  (unsigned long long)rx,(unsigned long long)done,(unsigned long long)SDL_GetPerformanceCounter(),
  (unsigned long long)SDL_GetPerformanceFrequency());
 destroy(e,im);av_frame_unref(old);av_frame_move_ref(old,f);SDL_PumpEvents();
-if(!count)start=SDL_GetTicks64();count++;if(count%30==0){
-    printf("%d %d %d %lu\n",in,count,skip,SDL_GetTicks64()-start); fflush(stdout);
+if(!start)start=now;count++;if(now-last_hb>=500){
+    last_hb=now;
+    printf("%d %d %d %lu\n",in,count,skip,(unsigned long)(now-start)); fflush(stdout);
     if(trace)fflush(trace);
 }
 }

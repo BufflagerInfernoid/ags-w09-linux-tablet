@@ -136,3 +136,9 @@ Windows 桌面「USB 副屏」 / USB-Display.cmd
 - 平板侧：非 Raw XI2 事件（`XI_Motion`/`XI_ButtonPress`）在副屏全屏 `view_sync`（SDL 全屏窗口）下会被该窗口截获，根窗口选择收不到；因此改为 `XISelectEvents` 选择 `XIAllMasterDevices` 的 **Raw 事件**（`XI_RawButtonPress/Release/Motion`，类型 15/16/17），`XIQueryVersion` 请求 **2.4**（注意：请求 2.0 在实机按下期间会丢 RawMotion），`XSync` 后按事件唤醒并调 `XQueryPointer` 读转换后坐标。连续 RawMotion 合并取最新位置，按下/抬起立即输出，连续移动不插重复坐标；输出格式、`streaming()` 退出条件、`ags-panel` 与右上角面板区域屏蔽不变。
 - Windows 桥接侧：`timeBeginPeriod(1)`（原空管道 `wait(5ms)` 实测睡 ~15.6 ms）+ 空管道等待缩到 2 ms；副屏显示几何缓存 0.25 s 并在 `inject` 复用（原每事件两次 `screens()` 各约 0.78 ms）；`streaming()` 改为每秒读一次 `receiver.state`，不再每 0.4 s 扫 `/proc`。
 - 实机结果：全屏下按下/移动/抬起全部按序到达；监视器空闲稳态 CPU 约 0.6%；125 Hz 连续画圆触摸 15 s 时提交 **59.99 fps、0 跳帧**；触点→Bridge `inject` 端到端延迟中位 **3.96 ms**（min 1.83、p95 7.69 ms）；副屏 `/stop` 后远端监视器 0.8 s 内以 rc=0 自行退出。生效需重启 Windows 控制窗后重新勾选「平板触控」。详见 [诊断记录](../docs/诊断-20261230.md)。
+
+## 2026-12-30 晚间更新：真手指 RawTouch、编码泵动/延迟、Firefox 切换
+
+- **`usb_touch.py`**：仅选 `15/16/17` 收不到纯触摸屏 `cyttsp5` 的触点，必须同时选 **`XI_RawTouchBegin/Update/End`（18/19/20）**；切勿把非 Raw 的 `21/22/23` 放进根窗口掩码（会 `BadValue` 导致 SOURCE 秒退）。`detail` 必须在 `XFreeEventData` 前读取。`Bridge` 异常写入 `runtime/touch.log` 并等待松开重触；存在 `/run/user/10000/ags-local-app`（本地应用在前台）时本次笔画不注入 Windows。
+- **编码与低延迟显示**：`usb_display_engine.py` 使用单遍 `h264_nvenc -preset p2 -tune ull -profile:v high -bf 0 -rc vbr -cq 20 -g 60 -maxrate rate*2M -bufsize rate*375k`（消除小 VBV 量化泵动导致的投屏闪；**不要用 `multipass fullres`**，实时缓冲可达 1.24s）。`view_fast.c` 用管道 `FIONREAD` 积压 EMA>48000 作跳帧安全阀并每 0.5s 定时心跳；`usb_display_receiver.py` 用 16KB `recv` 平滑入管；保持 `vsync=0`（比 `vsync=1` 快约 40–60ms）。
+- **本地应用与副屏切换**：`ags-browser.py` 打开 Firefox 时临时去掉 `view_sync` 的 `FULLSCREEN`（推流与解码照常，viewer 不重启）并创建 `ags-local-app` 标记；点击 `view_sync` 窗口/任务栏按钮或桌面（或关闭 Firefox）后，`tablet_control.py` 自动恢复副屏全屏。详见 `docs/诊断-20261230.md` §8。

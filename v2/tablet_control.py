@@ -330,19 +330,23 @@ orb.set_name("orb")
 orb.set_size_request(54,54)
 ball.add(orb)
 streaming=False
+last_viewer_pid=0
 animation=0
 flag=pathlib.Path("/run/user/10000/ags-panel")
+local_flag=pathlib.Path("/run/user/10000/ags-local-app")
 def restore_viewer(serial):
     # XFWM may restore focus but leave its panels above the fullscreen SDL window.
     if serial!=animation or not streaming or dismiss.get_visible():
         return False
     expected="1" if panel.get_visible() else "0"
     def repair():
+        if local_flag.exists():return
         state=json.loads(pathlib.Path("/run/user/10000/usb-display/receiver.state").read_text())
         pid=int(state.get("pid",0))
         if pid<=0 or state.get("state") not in ("streaming","holding"):return
         viewer=command("xdotool","search","--onlyvisible","--all","--pid",str(pid),"--class","^view_sync$")
         if not viewer.isdecimal():return
+        if "_NET_WM_STATE_FULLSCREEN" not in command("xprop","-id",viewer,"_NET_WM_STATE"):return
         stack=[int(x,16) for x in re.findall(r"0x[0-9a-fA-F]+",command("xprop","-root","_NET_CLIENT_LIST_STACKING"))]
         if int(viewer) not in stack:return
         docks=command("xdotool","search","--onlyvisible","--class","^Xfce4-panel$").split()
@@ -404,16 +408,64 @@ def swipe(widget,callback):
     return drag
 gestures=[swipe(orb,lambda x,y:open_panel() if not panel.get_visible() else None),
           swipe(header,lambda x,y:hide()),swipe(back,lambda x,y:hide())]
+local_check_busy=False
+def check_local_mode():
+    # Local app (e.g. Firefox) is in front of a still-running stream. Return to
+    # fullscreen viewer only when the user activates viewer or desktop.
+    if not streaming or not local_flag.exists() or panel.get_visible():
+        return
+    act=command("xprop","-root","_NET_ACTIVE_WINDOW")
+    m=re.search(r"0x[0-9a-fA-F]+",act)
+    aw=int(m.group(0),16) if m else 0
+    state=json.loads(pathlib.Path("/run/user/10000/usb-display/receiver.state").read_text())
+    pid=int(state.get("pid",0))
+    if pid<=0:return
+    viewer=command("xdotool","search","--onlyvisible","--all","--pid",str(pid),"--class","^view_sync$").split()
+    vwid=int(viewer[0]) if viewer else 0
+    back=False
+    if aw and aw==vwid:
+        back=True
+    elif aw:
+        back="xfdesktop" in command("xprop","-id",str(aw),"WM_CLASS").lower()
+    if back:
+        local_flag.unlink(missing_ok=True)
+        if vwid:
+            command("xdotool","windowstate","--add","FULLSCREEN",str(vwid))
+        command("busctl","--user","call","org.onboard.Onboard","/org/onboard/Onboard/Keyboard",
+                "org.onboard.Onboard.Keyboard","Hide")
+        GLib.timeout_add(350,restore_viewer,animation)
+    elif vwid and "_NET_WM_STATE_FULLSCREEN" in command("xprop","-id",str(vwid),"_NET_WM_STATE"):
+        command("xdotool","windowstate","--remove","FULLSCREEN",str(vwid))
+
 def update():
-    global streaming
+    global streaming,last_viewer_pid,animation
     try:state=json.loads(pathlib.Path("/run/user/10000/usb-display/receiver.state").read_text())
     except Exception:state={}
     live=state.get("state") in ("streaming","holding")
+    try:pid=int(state.get("pid",0)) if live else 0
+    except Exception:pid=0
     if streaming!=live:
         streaming=live
+        last_viewer_pid=pid
         usb.set_label("断开副屏" if live else "连接电脑")
         hide()
         ball.present()
+    elif live and pid>0 and last_viewer_pid and pid!=last_viewer_pid:
+        # view_sync was replaced while streaming stayed True: XFCE panels may cover it again.
+        last_viewer_pid=pid
+        animation+=1
+        GLib.timeout_add(400,restore_viewer,animation)
+    if not live and local_flag.exists():
+        try:local_flag.unlink()
+        except OSError:pass
+    elif live and local_flag.exists():
+        global local_check_busy
+        if not local_check_busy:
+            local_check_busy=True
+            def local_done(_):
+                global local_check_busy
+                local_check_busy=False
+            background(check_local_mode,local_done)
     if panel.get_visible():
         if live and "frames" in state:
             note.set_text(f"已显示 {state['frames']} 帧     跳过 {state.get('skipped',0)} 帧")

@@ -2,6 +2,7 @@
 import base64
 import ctypes as c
 from ctypes import wintypes as W
+import pathlib
 import subprocess as sp
 import threading
 import msvcrt
@@ -9,8 +10,10 @@ import time
 import win32_display as wd
 
 # Raw XI2 events still reach the root selection under fullscreen SDL view_sync;
-# non-raw Motion/Button events are swallowed by view_sync. Query pointer coords
-# only when a raw event wakes us, so idle CPU stays near zero.
+# non-raw Motion/Button events are swallowed by view_sync. Real touchscreens
+# (cyttsp5) emit RawTouchBegin/Update/End rather than RawButton, and pure MT
+# devices have no BTN_LEFT (so mask&256 stays 0). Track touch IDs + left button.
+# Query pointer coords only once per pending batch, keeping idle CPU near zero.
 SOURCE = """
 import ctypes as c, time, pathlib, select
 
@@ -56,7 +59,8 @@ if xi.XIQueryVersion(d, c.byref(major), c.byref(minor)) != 0:
     raise SystemExit(1)
 
 XI_RawButtonPress, XI_RawButtonRelease, XI_RawMotion = 15, 16, 17
-RAW_EVENTS = (XI_RawButtonPress, XI_RawButtonRelease, XI_RawMotion)
+XI_RawTouchBegin, XI_RawTouchUpdate, XI_RawTouchEnd = 18, 19, 20
+RAW_EVENTS = (15, 16, 17, 18, 19, 20)
 mask = (c.c_ubyte * 4)()
 for t in RAW_EVENTS:
     mask[t >> 3] |= (1 << (t & 7))
@@ -80,10 +84,18 @@ def streaming():
         return False
 
 
+def detail_of(ck):
+    # XIRawEvent on LP64: ... time at 40 (8 bytes), deviceid at 48, sourceid at 52, detail at 56.
+    # Must be called BEFORE XFreeEventData (which frees cookie.data).
+    return c.c_int.from_address(ck.data + 56).value if ck.data else -1
+
+
 blocked = False
 flag = pathlib.Path("/run/user/10000/ags-panel")
-last = None
-down = 0
+local_flag = pathlib.Path("/run/user/10000/ags-local-app")
+touches = set()
+left_button = False
+emitted = None
 prev_down = 0
 px = py = 0
 stamp = 0.0
@@ -96,37 +108,60 @@ while True:
         alive = now + 1.0
     if x.XPending(d) == 0:
         select.select([fd], [], [], .05)
-    changed = False
-    while x.XPending(d):
+    have = False
+    budget = 512
+    while x.XPending(d) and budget > 0:
+        budget -= 1
         x.XNextEvent(d, evp)
         ck = c.cast(evp, c.POINTER(XGenericEventCookie)).contents
         et = -1
+        det = -1
         if ck.type == 35 and ck.extension == op.value and x.XGetEventData(d, evp):
             et = ck.evtype
+            det = detail_of(ck)
             x.XFreeEventData(d, evp)
-        if et in RAW_EVENTS and x.XQueryPointer(d, r, *qrefs):
-            nx, ny = qx.value, qy.value
-            nd = 1 if (qm.value & 256) else 0
-            if nd != down or (nd and (nx, ny) != (px, py)):
-                changed = True
-            down = nd
-            px, py = nx, ny
-            if et != XI_RawMotion:
-                break
+        if et in (18, 19):
+            if det >= 0:
+                touches.add(det)
+            have = True
+        elif et == 20:
+            touches.discard(det)
+            have = True
+        elif et == 15:
+            if det == 1:
+                left_button = True
+            have = True
+        elif et == 16:
+            if det == 1:
+                left_button = False
+            have = True
+        elif et == 17:
+            have = True
+    if not have:
+        if now - stamp > .5:
+            out = 0 if blocked else (1 if (touches or left_button) else 0)
+            print(out, px, py, flush=True)
+            stamp = now
+        continue
+    if x.XQueryPointer(d, r, *qrefs):
+        px = max(0, min(1279, qx.value))
+        py = max(0, min(799, qy.value))
+    down = 1 if (touches or left_button) else 0
     if not down:
         blocked = False
     elif not prev_down:
         try:
-            blocked = flag.read_text().strip() == "1"
+            blocked = flag.read_text().strip() == "1" or local_flag.exists()
         except OSError:
-            blocked = False
+            blocked = local_flag.exists()
         blocked = blocked or (px >= 1210 and 80 <= py <= 145)
     prev_down = down
     out = 0 if blocked else down
-    if changed or last != out or now - stamp > .5:
+    cur = (out, px, py)
+    if emitted is None or out != emitted[0] or (down and (px, py) != (emitted[1], emitted[2])) or now - stamp > .5:
         print(out, px, py, flush=True)
         stamp = now
-        last = out
+        emitted = cur
 """
 SSH=["wsl.exe","-d","Ubuntu-24.04","-u","builder","--","ssh","-o","BatchMode=yes","-o","ConnectTimeout=4","-o","StrictHostKeyChecking=yes","-o","UserKnownHostsFile=/home/builder/.ssh/known_hosts_usb","-i","/home/builder/.ssh/id_ed25519","user@172.16.42.1"]
 SSH[-1:-1]=["-o","ServerAliveInterval=2","-o","ServerAliveCountMax=2"]
@@ -170,23 +205,51 @@ class Bridge:
     def __init__(self):
         self.cancel=threading.Event()
         self.status="正在连接触控…"
+        self.last_error=""
+        self._log_at=0.0
         self.thread=threading.Thread(target=self.run,daemon=True)
         self.thread.start()
+
+    def log_error(self, exc):
+        self.last_error=repr(exc)
+        now=time.monotonic()
+        if now-self._log_at<2.0:
+            return
+        self._log_at=now
+        try:
+            p=pathlib.Path(__file__).resolve().parent/"runtime"/"touch.log"
+            p.parent.mkdir(parents=True,exist_ok=True)
+            if p.exists() and p.stat().st_size>131072:
+                p.write_text("")
+            with p.open("a",encoding="utf-8") as f:
+                f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {type(exc).__name__}: {exc}\n")
+        except Exception:
+            pass
 
     def stop(self):
         self.cancel.set()
         self.thread.join(.4)
 
-    def run(self):
-        wd.u.SetThreadDpiAwarenessContext(-4)
-        c.windll.winmm.timeBeginPeriod(1)
-        last=None
+    def release(self, last, layout):
+        try:
+            if last is not None:
+                inject(last, 0x40000, layout[0] if layout else None)
+                return
+        except Exception:
+            pass
+        try:
+            wd.u.mouse_event(4, 0, 0, 0, 0)
+        except Exception:
+            pass
+
+    def session(self):
         proc=None
+        last=None
+        layout=None
+        armed=False
+        layout_at=0.0
         try:
             proc=sp.Popen(SSH,stdout=sp.PIPE,stderr=sp.DEVNULL,creationflags=sp.CREATE_NO_WINDOW)
-            armed=False
-            layout=None
-            layout_at=0.0
             while not self.cancel.is_set():
                 if not c.windll.kernel32.PeekNamedPipe(
                     c.c_void_p(msvcrt.get_osfhandle(proc.stdout.fileno())),
@@ -196,33 +259,64 @@ class Bridge:
                     if proc.poll() is not None:raise RuntimeError("连接中断")
                     self.cancel.wait(.002)
                     continue
-                down,x,y=map(int,proc.stdout.readline().split())
+                line=proc.stdout.readline()
+                if not line:raise RuntimeError("连接中断")
                 if self.cancel.is_set():break
-                self.status="已开启 · 单指触控"
-                if not down:
-                    if last is not None:inject(last,0x40000,layout[0] if layout else None)
+                parts=line.split()
+                if len(parts)!=3:continue
+                down,x,y=map(int,parts)
+                try:
+                    if not down:
+                        if last is not None:self.release(last,layout)
+                        last=None
+                        armed=True
+                        layout=None
+                        if not self.cancel.is_set():self.status="已开启 · 单指触控"
+                        continue
+                    if not armed:continue
+                    now=time.monotonic()
+                    if layout is None or now-layout_at>0.25:
+                        v=wd.vdd_screen()
+                        if not v[3] or v[2]&4:raise RuntimeError("副屏不可用")
+                        rot=wd.orientation(v[0])
+                        if last is not None and layout is not None and layout!=(v,rot):raise RuntimeError("方向已变")
+                        layout=(v,rot)
+                        layout_at=now
+                    v,rot=layout
+                    x=max(0,min(1279,x))
+                    y=max(0,min(799,y))
+                    pos=point(v[3],rot,x,y)
+                    if pos!=last:
+                        inject(pos,0x10006 if last is None else 0x20006,v)
+                        last=pos
+                    self.status="已开启 · 单指触控"
+                except (ValueError,RuntimeError,OSError) as exc:
+                    # One bad point or transient injection error must not kill the bridge.
+                    self.log_error(exc)
+                    self.release(last,layout)
                     last=None
-                    armed=True
-                    continue
-                if not armed:continue
-                now=time.monotonic()
-                if layout is None or now-layout_at>0.25:
-                    v=wd.vdd_screen()
-                    if not v[3] or v[2]&4:raise RuntimeError("副屏不可用")
-                    rot=wd.orientation(v[0])
-                    if last is not None and layout!=(v,rot):raise RuntimeError("方向已变")
-                    layout=(v,rot)
-                    layout_at=now
-                v,rot=layout
-                pos=point(v[3],rot,x,y)
-                if pos!=last:
-                    inject(pos,0x10006 if last is None else 0x20006,v)
-                    last=pos
-        except Exception as exc:
-            self.status="触控已关闭 · "+str(exc)
+                    armed=False
+                    layout=None
+                    self.status="触控暂不可用 · 松开重触"
         finally:
-            if last is not None:
-                try:inject(last,0x48000)
-                except (RuntimeError,OSError):wd.u.mouse_event(4,0,0,0,0)
-            if proc and proc.poll() is None:proc.terminate()
+            self.release(last,layout)
+            if proc and proc.poll() is None:
+                proc.terminate()
+                try:proc.wait(1)
+                except Exception:pass
+
+    def run(self):
+        wd.u.SetThreadDpiAwarenessContext(-4)
+        c.windll.winmm.timeBeginPeriod(1)
+        try:
+            while not self.cancel.is_set():
+                try:
+                    self.session()
+                except Exception as exc:
+                    self.log_error(exc)
+                    self.status="触控连接中断 · 重连中"
+                if self.cancel.is_set():break
+                self.status="触控连接中断 · 重连中"
+                self.cancel.wait(1.0)
+        finally:
             c.windll.winmm.timeEndPeriod(1)
