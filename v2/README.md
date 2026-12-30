@@ -130,3 +130,5 @@ Windows 桌面「USB 副屏」 / USB-Display.cmd
     gcc -O2 -Inative -Iheaders/usr/include view_fast.c -o view_sync -Lnative/libavcodec -Lnative/libavutil -lavcodec -lavutil -l:libSDL2-2.0.so.0 -l:libEGL.so.1 -l:libGLESv2.so.2
 
 实机 60 秒测试共采样 467 次。通过 USB SSH 读取 X11 测试图案的帧号，启动 6 秒后各 6 秒窗口中位数为 62–63 毫秒。此值不包含液晶响应时间。
+
+**2026-12-30 触控监视改为 XInput2 事件驱动**：原 `usb_touch.py` 以 `XQueryPointer` 每 12 ms 轮询，占平板单核 9–13%，并让 `view_sync` 提交降到 57.9 fps（10 分钟跳 1493 帧）；关闭轮询后为 60.0 fps、跳 0。现改用 `XISelectEvents`（`XIAllDevices`，实机验证 `XIAllMasterDevices` 收不到 XTEST/合成事件）+ `select` 等 X 连接，只在按下/移动/抬起或 0.5 s 心跳时输出，接口与面板屏蔽逻辑不变，空闲约 0.3% CPU。平板端用 xdotool 合成事件单测通过；需重启 Windows 控制窗加载新代码后做端到端复验。详见 [诊断记录](../docs/诊断-20261230.md)。

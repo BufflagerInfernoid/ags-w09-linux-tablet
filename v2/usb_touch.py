@@ -9,41 +9,128 @@ import win32_display as wd
 
 # Read the X11 pointer after the cyttsp5 coordinate transformation.
 SOURCE = """
-import ctypes as c, time, pathlib
-x=c.CDLL("libX11.so.6")
-x.XOpenDisplay.restype=c.c_void_p
-d=c.c_void_p(x.XOpenDisplay(b":0"))
-if not d: raise SystemExit(1)
-r=x.XDefaultRootWindow(d)
-a,b=c.c_ulong(),c.c_ulong()
-px,py,wx,wy,mask=[c.c_int() for _ in range(5)]
+import ctypes as c, time, pathlib, select
+
+x = c.CDLL("libX11.so.6")
+xi = c.CDLL("libXi.so.6")
+
+x.XOpenDisplay.restype = c.c_void_p
+x.XOpenDisplay.argtypes = [c.c_char_p]
+x.XDefaultRootWindow.restype = c.c_ulong
+x.XDefaultRootWindow.argtypes = [c.c_void_p]
+x.XConnectionNumber.argtypes = [c.c_void_p]
+x.XPending.argtypes = [c.c_void_p]
+x.XNextEvent.argtypes = [c.c_void_p, c.c_void_p]
+xi.XQueryExtension.argtypes = [c.c_void_p, c.c_char_p, c.POINTER(c.c_int), c.POINTER(c.c_int), c.POINTER(c.c_int)]
+xi.XIQueryVersion.argtypes = [c.c_void_p, c.POINTER(c.c_int), c.POINTER(c.c_int)]
+xi.XISelectEvents.argtypes = [c.c_void_p, c.c_ulong, c.c_void_p, c.c_int]
+xi.XGetEventData.argtypes = [c.c_void_p, c.c_void_p]
+xi.XGetEventData.restype = c.c_int
+xi.XFreeEventData.argtypes = [c.c_void_p, c.c_void_p]
+
+
+class XIEventMask(c.Structure):
+    _fields_ = [("deviceid", c.c_int), ("mask_len", c.c_int), ("mask", c.POINTER(c.c_ubyte))]
+
+
+class XGenericEventCookie(c.Structure):
+    _fields_ = [("type", c.c_int), ("serial", c.c_ulong), ("send_event", c.c_int), ("display", c.c_void_p),
+                ("extension", c.c_int), ("evtype", c.c_int), ("cookie", c.c_uint), ("data", c.c_void_p)]
+
+
+class XIDeviceEvent(c.Structure):
+    _fields_ = [
+        ("type", c.c_int), ("serial", c.c_ulong), ("send_event", c.c_int), ("display", c.c_void_p),
+        ("extension", c.c_int), ("evtype", c.c_int), ("time", c.c_ulong),
+        ("deviceid", c.c_int), ("sourceid", c.c_int), ("detail", c.c_int),
+        ("root", c.c_ulong), ("event", c.c_ulong), ("child", c.c_ulong),
+        ("root_x", c.c_double), ("root_y", c.c_double), ("event_x", c.c_double), ("event_y", c.c_double),
+        ("flags", c.c_int), ("mods", c.c_int), ("group", c.c_int), ("buttons_len", c.c_uint),
+    ]
+
+
+d = c.c_void_p(x.XOpenDisplay(b":0"))
+if not d:
+    raise SystemExit(1)
+r = x.XDefaultRootWindow(d)
+
+op = c.c_int(); ev = c.c_int(); er = c.c_int()
+if not xi.XQueryExtension(d, b"XInputExtension", c.byref(op), c.byref(ev), c.byref(er)):
+    raise SystemExit(1)
+major = c.c_int(2); minor = c.c_int(0)
+if xi.XIQueryVersion(d, c.byref(major), c.byref(minor)) != 0:
+    raise SystemExit(1)
+
+XI_ButtonPress, XI_ButtonRelease, XI_Motion = 4, 5, 6
+mask = (c.c_ubyte * 4)()
+for t in (XI_ButtonPress, XI_ButtonRelease, XI_Motion):
+    mask[t >> 3] |= (1 << (t & 7))
+em = XIEventMask(0, 4, c.cast(mask, c.POINTER(c.c_ubyte)))  # XIAllDevices
+xi.XISelectEvents(d, r, c.byref(em), 1)
+
+evbuf = (c.c_long * 24)()
+evp = c.cast(evbuf, c.c_void_p)
+fd = x.XConnectionNumber(d)
+
+
 def streaming():
     for p in pathlib.Path('/proc').glob('[0-9]*/comm'):
         try:
-            if p.read_bytes().strip() in (b'view',b'view_fast',b'view_sync'): return True
-        except OSError: pass
+            if p.read_bytes().strip() in (b'view', b'view_fast', b'view_sync'):
+                return True
+        except OSError:
+            pass
     return False
-blocked=False
-flag=pathlib.Path("/run/user/10000/ags-panel")
-last=None
-alive=0
+
+
+blocked = False
+flag = pathlib.Path("/run/user/10000/ags-panel")
+last = None
+down = 0
+px = py = 0
+stamp = 0.0
+alive = 0.0
 while True:
     if time.monotonic() >= alive:
-        if not streaming():break
-        alive=time.monotonic()+.4
-    if not x.XQueryPointer(d,r,*[c.byref(i) for i in (a,b,px,py,wx,wy,mask)]): break
-    down=int(bool(mask.value&256))
-    if not down:blocked=False
+        if not streaming():
+            break
+        alive = time.monotonic() + .4
+    changed = False
+    if not x.XPending(d):
+        select.select([fd], [], [], .1)
+    if x.XPending(d):
+        x.XNextEvent(d, evp)
+        ck = c.cast(evp, c.POINTER(XGenericEventCookie)).contents
+        if ck.type == 35 and ck.extension == op.value and xi.XGetEventData(d, c.byref(ck)):
+            de = c.cast(ck.data, c.POINTER(XIDeviceEvent)).contents
+            t = de.evtype
+            if t == XI_ButtonPress and de.detail == 1:
+                down = 1
+                px = int(round(de.root_x)); py = int(round(de.root_y))
+                changed = True
+            elif t == XI_ButtonRelease and de.detail == 1:
+                down = 0
+                px = int(round(de.root_x)); py = int(round(de.root_y))
+                changed = True
+            elif t == XI_Motion and down:
+                nx = int(round(de.root_x)); ny = int(round(de.root_y))
+                if (nx, ny) != (px, py):
+                    px, py = nx, ny
+                    changed = True
+            xi.XFreeEventData(d, c.byref(ck))
+    if not down:
+        blocked = False
     elif not last and not blocked:
-        try: blocked=flag.read_text().strip()=="1"
-        except OSError: blocked=False
-        blocked=blocked or (px.value>=1210 and 80<=py.value<=145)
-    if blocked:down=0
-    if down or last!=down or time.monotonic()-stamp>.5:
-        print(down,px.value,py.value,flush=True)
-        stamp=time.monotonic()
-    last=down
-    time.sleep(.012)
+        try:
+            blocked = flag.read_text().strip() == "1"
+        except OSError:
+            blocked = False
+        blocked = blocked or (px >= 1210 and 80 <= py <= 145)
+    out = 0 if blocked else down
+    if changed or last != out or time.monotonic() - stamp > .5:
+        print(out, px, py, flush=True)
+        stamp = time.monotonic()
+    last = out
 """
 SSH=["wsl.exe","-d","Ubuntu-24.04","-u","builder","--","ssh","-o","BatchMode=yes","-o","ConnectTimeout=4","-o","StrictHostKeyChecking=yes","-o","UserKnownHostsFile=/home/builder/.ssh/known_hosts_usb","-i","/home/builder/.ssh/id_ed25519","user@172.16.42.1"]
 SSH[-1:-1]=["-o","ServerAliveInterval=2","-o","ServerAliveCountMax=2"]
