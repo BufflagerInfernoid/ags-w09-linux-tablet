@@ -131,4 +131,8 @@ Windows 桌面「USB 副屏」 / USB-Display.cmd
 
 实机 60 秒测试共采样 467 次。通过 USB SSH 读取 X11 测试图案的帧号，启动 6 秒后各 6 秒窗口中位数为 62–63 毫秒。此值不包含液晶响应时间。
 
-**2026-12-30 触控监视改为 XInput2 事件驱动**：原 `usb_touch.py` 以 `XQueryPointer` 每 12 ms 轮询，占平板单核 9–13%，并让 `view_sync` 提交降到 57.9 fps（10 分钟跳 1493 帧）；关闭轮询后为 60.0 fps、跳 0。现改用 `XISelectEvents`（`XIAllDevices`，实机验证 `XIAllMasterDevices` 收不到 XTEST/合成事件）+ `select` 等 X 连接，只在按下/移动/抬起或 0.5 s 心跳时输出，接口与面板屏蔽逻辑不变，空闲约 0.3% CPU。平板端用 xdotool 合成事件单测通过；需重启 Windows 控制窗加载新代码后做端到端复验。详见 [诊断记录](../docs/诊断-20261230.md)。
+**2026-12-30 触控监视与桥接延迟修复（全屏实机验证通过）**：原 `usb_touch.py` 以 `XQueryPointer` 每 12 ms 轮询，占平板单核 9–13%，并让 `view_sync` 提交降到 57.9 fps（10 分钟跳 1493 帧）。
+
+- 平板侧：非 Raw XI2 事件（`XI_Motion`/`XI_ButtonPress`）在副屏全屏 `view_sync`（SDL 全屏窗口）下会被该窗口截获，根窗口选择收不到；因此改为 `XISelectEvents` 选择 `XIAllMasterDevices` 的 **Raw 事件**（`XI_RawButtonPress/Release/Motion`，类型 15/16/17），`XIQueryVersion` 请求 **2.4**（注意：请求 2.0 在实机按下期间会丢 RawMotion），`XSync` 后按事件唤醒并调 `XQueryPointer` 读转换后坐标。连续 RawMotion 合并取最新位置，按下/抬起立即输出，连续移动不插重复坐标；输出格式、`streaming()` 退出条件、`ags-panel` 与右上角面板区域屏蔽不变。
+- Windows 桥接侧：`timeBeginPeriod(1)`（原空管道 `wait(5ms)` 实测睡 ~15.6 ms）+ 空管道等待缩到 2 ms；副屏显示几何缓存 0.25 s 并在 `inject` 复用（原每事件两次 `screens()` 各约 0.78 ms）；`streaming()` 改为每秒读一次 `receiver.state`，不再每 0.4 s 扫 `/proc`。
+- 实机结果：全屏下按下/移动/抬起全部按序到达；监视器空闲稳态 CPU 约 0.6%；125 Hz 连续画圆触摸 15 s 时提交 **59.99 fps、0 跳帧**；触点→Bridge `inject` 端到端延迟中位 **3.96 ms**（min 1.83、p95 7.69 ms）；副屏 `/stop` 后远端监视器 0.8 s 内以 rc=0 自行退出。生效需重启 Windows 控制窗后重新勾选「平板触控」。详见 [诊断记录](../docs/诊断-20261230.md)。
