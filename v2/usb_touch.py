@@ -15,7 +15,7 @@ import win32_display as wd
 # 18/19/20 are non-raw XI_Touch*, 22/23/24 are XI_RawTouchBegin/Update/End.
 # RawTouch valuators are screen-aligned 0..65535 (no extra CTM rotation).
 SOURCE = r"""
-import ctypes as c, time, pathlib, select, subprocess as sp, re, os
+import ctypes as c, time, pathlib, select, subprocess as sp, re, os, math
 
 os.environ.setdefault("DISPLAY", ":0")
 os.environ.setdefault("XAUTHORITY", "/home/user/.Xauthority")
@@ -190,10 +190,16 @@ FLAG = pathlib.Path("/run/user/10000/ags-panel")
 LOCAL_FLAG = pathlib.Path("/run/user/10000/ags-local-app")
 EDGE_FLAG = pathlib.Path("/run/user/10000/ags-edge-mode")
 EDGE_TARGET = pathlib.Path("/run/user/10000/ags-edge-target")
+EDGE_ACTIVE = pathlib.Path("/run/user/10000/ags-edge-active")
 # Inner 1152x720 video rect matches view_fast.c glViewport(64,40,1152,720).
 IX0, IX1, IY0, IY1 = 64, 1216, 40, 760
 blocked = False
 touches = set()
+tpos = {}
+tstart = {}
+primary = None
+multi = None
+edge_grab = False
 left_button = False
 emitted = None
 px = py = 0
@@ -206,8 +212,22 @@ left_tap_at = 0.0
 last_edge_on = False
 
 
+ctrl_count = 0
+
+
 def ctrl(line):
-    dbg_line("ctrl " + line)
+    # The wheel flushes every 12 ms, so the debug log is throttled to keep the
+    # last minutes readable; the line itself is always sent to the bridge.
+    global ctrl_count
+    ctrl_count += 1
+    quiet = False
+    if line.startswith("G "):
+        try:
+            quiet = abs(float(line.split()[2])) < 8 and (ctrl_count % 8) != 0
+        except Exception:
+            quiet = False
+    if not quiet:
+        dbg_line("ctrl " + line)
     print(line, flush=True)
 
 
@@ -240,17 +260,112 @@ def edge_active():
     return not LOCAL_FLAG.exists()
 
 
+def set_edge_active(strip, x=0, y=0):
+    # A1: view_fast.c draws a local glow under the finger inside the strip.
+    try:
+        EDGE_ACTIVE.write_text(f"{strip} {int(x)} {int(y)}")
+    except OSError:
+        pass
+
+
+def clear_edge_active():
+    try:
+        if EDGE_ACTIVE.exists():
+            EDGE_ACTIVE.unlink()
+    except OSError:
+        pass
+
+
+def multi_points():
+    ids = [i for i in touches if i in tpos]
+    if not ids:
+        return None, [], 0.0
+    pts = [tpos[i] for i in ids]
+    cx = sum(p[0] for p in pts) / len(pts)
+    cy = sum(p[1] for p in pts) / len(pts)
+    dist = 0.0
+    if len(pts) >= 2:
+        dist = math.dist(pts[0], pts[1])
+    return (cx, cy), ids, dist
+
+
+def begin_multi(now):
+    # B1/B2/B6: two or more fingers are a gesture, never a mouse move.
+    global multi, blocked, gest, edge_stroke
+    cent, ids, dist = multi_points()
+    if cent is None:
+        return
+    multi = {"t0": now, "ids": set(ids), "c0": cent, "d0": dist,
+             "fired": None, "last_r": 1.0, "mx": 0}
+    blocked = True
+    gest = None
+    edge_stroke = False
+    emit_pt((px, py), 0, now)
+    dbg_line(f"multi start ids={sorted(ids)} c0={cent} d0={dist:.1f}")
+
+
+def update_multi(now):
+    global multi
+    if multi is None:
+        return
+    cent, ids, dist = multi_points()
+    if cent is None:
+        return
+    multi["ids"] = set(ids)
+    for i in multi["ids"]:
+        s = tstart.get(i)
+        p = tpos.get(i)
+        if s and p:
+            multi["mx"] = max(multi["mx"], abs(p[0] - s[0]) + abs(p[1] - s[1]))
+    dcx = cent[0] - multi["c0"][0]
+    dcy = cent[1] - multi["c0"][1]
+    d0 = multi["d0"]
+    ratio = (dist / d0) if d0 > 20 else 1.0
+    if multi["fired"] is None and abs(ratio - 1.0) > 0.18:
+        # B6: pinch -> zoom (the virtual desktop swipe was dropped).
+        multi["fired"] = "zoom"
+    if multi["fired"] == "zoom":
+        # B6: pinch -> ctrl + wheel.
+        dr = ratio - multi["last_r"]
+        if abs(dr) >= 0.05:
+            multi["last_r"] = ratio
+            steps = int(dr * 10)
+            if steps:
+                ctrl(f"C zoom {steps} {int(cent[0])} {int(cent[1])}")
+    dbg_line(f"multi ids={sorted(ids)} c=({cent[0]:.0f},{cent[1]:.0f}) "
+             f"d={dist:.1f} r={ratio:.2f} fired={multi['fired']}")
+
+
+def end_multi(now):
+    global multi, blocked, edge_stroke, gest, edge_grab
+    if multi is None:
+        return
+    dur = now - multi["t0"]
+    mx = multi.get("mx", 0)
+    dbg_line(f"multi end dur={dur:.3f} maxmove={mx} fired={multi['fired']}")
+    multi = None
+    blocked = False
+    edge_stroke = False
+    edge_grab = False
+    gest = None
+    emit_pt((px, py), 0, now)
+
+
 def begin_stroke(x, y, now):
-    global gest, edge_stroke, blocked
+    global gest, edge_stroke, blocked, edge_grab
     if edge_active() and edge_strip(x, y) != "center":
         st = edge_strip(x, y)
         gest = {"strip": st, "sx": x, "sy": y, "lx": x, "ly": y,
-                "t": now, "acc": 0, "emit_t": now, "fired": False}
+                "t": now, "acc": 0, "emit_t": now, "fired": False,
+                "adjusted": False, "maxd": 0, "gat": 0.0}
         edge_stroke = True
+        edge_grab = True
         blocked = False
+        set_edge_active(st, x, y)
         dbg_line(f"gesture start strip={st} at {x},{y}")
         return
     edge_stroke = False
+    edge_grab = False
     try:
         blocked = FLAG.read_text().strip() == "1" or LOCAL_FLAG.exists() or (x >= 1210 and 80 <= y <= 145)
     except OSError:
@@ -269,6 +384,13 @@ def move_stroke(x, y, now):
     dx = x - gest["lx"]
     dy = y - gest["ly"]
     gest["lx"], gest["ly"] = x, y
+    # A1: the glow follows the finger inside the strip.
+    md = max(abs(x - gest["sx"]), abs(y - gest["sy"]))
+    if md > gest["maxd"]:
+        gest["maxd"] = md
+    if now - gest["gat"] >= .04:
+        gest["gat"] = now
+        set_edge_active(st, x, y)
     if st == "left":
         if not gest["fired"]:
             if gest["sy"] - y > 60:
@@ -279,11 +401,26 @@ def move_stroke(x, y, now):
                 gest["fired"] = True
     else:
         gest["acc"] += dy if st == "right" else dx
-        if now - gest["emit_t"] >= .035 or abs(gest["acc"]) >= 24:
+        # Wheel feel: no dead zone, flush every 12 ms or 8 px so the scroll
+        # tracks the finger instead of lagging behind it.
+        if now - gest["emit_t"] >= .012 or abs(gest["acc"]) >= 8:
             if gest["acc"]:
                 ctrl(f"G {st} {gest['acc']}")
+                gest["adjusted"] = True
             gest["acc"] = 0
             gest["emit_t"] = now
+
+
+def check_long_press(now):
+    # B5: hold the top strip for one second without moving -> mute toggle.
+    # The test is the maximum travel since the press, so touch jitter does not
+    # block it, and once it fires the strip keeps working for the volume.
+    if gest is None or gest["strip"] != "top" or gest["fired"]:
+        return
+    if now - gest["t"] >= 1.0 and gest["maxd"] <= 10:
+        ctrl("C mute")
+        gest["fired"] = True
+        gest["acc"] = 0
 
 
 def end_stroke(x, y, now):
@@ -291,9 +428,10 @@ def end_stroke(x, y, now):
     if gest is not None:
         st = gest["strip"]
         moved = abs(x - gest["sx"]) + abs(y - gest["sy"])
-        dbg_line(f"end_stroke strip={st} moved={moved} dur={now-gest['t']:.3f} "
+        dur = now - gest["t"]
+        dbg_line(f"end_stroke strip={st} moved={moved} dur={dur:.3f} "
                  f"dt_top={now-top_tap_at:.3f} dt_left={now-left_tap_at:.3f} xy={x},{y}")
-        if st == "top" and moved < 28 and now - gest["t"] < .6:
+        if st == "top" and moved < 28 and dur < .6:
             if now - top_tap_at < .6:
                 tgt = EDGE_TARGET.read_text().strip() if EDGE_TARGET.exists() else "volume"
                 tgt = "video" if tgt == "volume" else "volume"
@@ -302,11 +440,17 @@ def end_stroke(x, y, now):
                 top_tap_at = 0.0
             else:
                 top_tap_at = now
+        elif st == "right" and gest["maxd"] < 12 and dur < 1.2:
+            # B4: tap on the right strip -> PageUp. The finger must have stayed
+            # within 12 px, otherwise it was a scroll.
+            ctrl("C pageup")
         gest = None
         edge_stroke = True
+        clear_edge_active()
     emit_pt((x, y), 0, now)
     blocked = False
     edge_stroke = False
+    edge_grab = False
 
 
 def emit_pt(pt, out, now):
@@ -330,6 +474,9 @@ while True:
         last_edge_on = edge_on
         tgt = EDGE_TARGET.read_text().strip() if EDGE_TARGET.exists() else "volume"
         ctrl("T " + (tgt if edge_on else "edge_off"))
+        if not edge_on:
+            clear_edge_active()
+    check_long_press(now)
     if x.XPending(d) == 0:
         select.select([fd], [], [], .05)
         if now - stamp > .5:
@@ -357,20 +504,43 @@ while True:
             if det >= 0:
                 was_empty = not touches
                 touches.add(det)
+                if was_empty:
+                    primary = det
             if rxy:
-                px, py = to_screen(*rxy)
-                dbg_line(f"touch et={et} det={det} raw={rxy[0]:.1f},{rxy[1]:.1f} -> {px},{py}")
+                tp = to_screen(*rxy)
+                if det >= 0:
+                    tpos[det] = tp
+                    tstart.setdefault(det, (tp[0], tp[1], now))
+                    if det == primary:
+                        px, py = tp
+                dbg_line(f"touch et={et} det={det} raw={rxy[0]:.1f},{rxy[1]:.1f} -> {tp}")
             else:
                 was_empty = False
-            if was_empty:
+            if multi is not None:
+                update_multi(now)
+            elif len(touches) >= 2 and not edge_grab:
+                begin_multi(now)
+            elif was_empty:
                 begin_stroke(px, py, now)
-            else:
+            elif len(touches) < 2:
                 move_stroke(px, py, now)
         elif et == 24:
             dbg_line(f"end et={et} det={det} touches_before={sorted(touches)}")
+            s = tstart.pop(det, None)
+            p = tpos.pop(det, None)
+            if multi is not None and s and p:
+                multi["mx"] = max(multi["mx"], abs(p[0] - s[0]) + abs(p[1] - s[1]))
             touches.discard(det)
-            if not touches and not left_button:
-                end_stroke(px, py, now)
+            if primary == det and touches:
+                primary = next(iter(touches))
+            if multi is not None:
+                if touches:
+                    update_multi(now)
+                else:
+                    end_multi(now)
+            else:
+                if not touches and not left_button:
+                    end_stroke(px, py, now)
         elif et in (15, 16):
             if det == 1:
                 if et == 15 and not left_button:
@@ -391,11 +561,47 @@ while True:
                 px = max(0, min(SW - 1, qx.value))
                 py = max(0, min(SH - 1, qy.value))
             move_stroke(px, py, now)
+
+clear_edge_active()
 """
 from ags_ssh import ssh_base
 SSH=ssh_base()
 SSH[-1:-1]=["-o","ServerAliveInterval=2","-o","ServerAliveCountMax=2"]
 SSH.append("python3 -u -c \"import base64;exec(base64.b64decode('"+base64.b64encode(SOURCE.encode()).decode()+"'))\"")
+
+# Tablet screen rect of the inner video area; mirrors the SOURCE constants and
+# view_fast.c glViewport(64,40,1152,720).
+IX0, IX1, IY0, IY1 = 64, 1216, 40, 760
+
+
+def tablet_to_vdd(tx, ty):
+    """Map a tablet screen coordinate into the 1280x800 VDD coordinate space."""
+    x = int(max(0, min(1279, round((tx - IX0) * 1280 / (IX1 - IX0)))))
+    y = int(max(0, min(799, round((ty - IY0) * 800 / (IY1 - IY0)))))
+    return x, y
+
+
+def fg_window():
+    """Class name and title of the foreground window, for Task View detection."""
+    u = wd.u
+    try:
+        u.GetForegroundWindow.restype = c.c_void_p
+        u.GetClassNameW.argtypes = [c.c_void_p, c.c_wchar_p, c.c_int]
+        u.GetWindowTextW.argtypes = [c.c_void_p, c.c_wchar_p, c.c_int]
+    except Exception:
+        pass
+    hwnd = u.GetForegroundWindow()
+    if not hwnd:
+        return "", ""
+    cls = c.create_unicode_buffer(256)
+    title = c.create_unicode_buffer(256)
+    try:
+        u.GetClassNameW(c.c_void_p(hwnd), cls, 256)
+        u.GetWindowTextW(c.c_void_p(hwnd), title, 256)
+    except Exception:
+        return "", ""
+    return cls.value or "", title.value or ""
+
 
 class Mouse(c.Structure):
     _fields_=[("dx",W.LONG),("dy",W.LONG),("data",W.DWORD),("flags",W.DWORD),
@@ -451,6 +657,9 @@ class Bridge:
         self.status="正在连接触控…"
         self.last_error=""
         self._log_at=0.0
+        self.tv_state=0
+        self.tv_at=0.0
+        self.last_fg=("", "")
         self.thread=threading.Thread(target=self.run,daemon=True)
         self.thread.start()
 
@@ -488,6 +697,9 @@ class Bridge:
             pass
 
     def handle_ctrl(self,parts):
+        if parts[0]=="C":
+            self.handle_cmd(parts)
+            return
         if parts[0]=="T":
             t=parts[1] if len(parts)>1 else ""
             if t=="edge_off":
@@ -505,15 +717,19 @@ class Bridge:
             return
         kind=parts[1]
         if kind=="left":
-            if parts[2]=="up":key_combo(0x5B,0x09)
-            elif parts[2]=="down":key_combo(0x5B,0x44)
+            if parts[2]=="up":
+                key_combo(0x5B,0x09)
+                self.tv_state=1
+                self.tv_at=time.monotonic()
+            elif parts[2]=="down":
+                self.show_desktop()
         elif kind in ("right","bottom"):
             now=time.monotonic()
             attr=kind+"_acc"
             if now-self.wheel_at>0.25:
                 setattr(self,attr,0)
             self.wheel_at=now
-            delta=int(parts[2])
+            delta=float(parts[2])
             # Windows wheel goes to window under cursor: place cursor on VDD if
             # it currently sits outside the secondary screen (e.g. main screen).
             try:
@@ -549,6 +765,74 @@ class Bridge:
                 vk=0x27 if steps>0 else 0x25
             for _ in range(abs(steps)):key_combo(vk)
 
+    def log_note(self,msg):
+        try:
+            p=pathlib.Path(__file__).resolve().parent/"runtime"/"touch.log"
+            p.parent.mkdir(parents=True,exist_ok=True)
+            if p.exists() and p.stat().st_size>131072:
+                p.write_text("")
+            with p.open("a",encoding="utf-8") as f:
+                f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {msg}\n")
+        except Exception:
+            pass
+
+    def task_view_open(self):
+        cls,title=fg_window()
+        self.last_fg=(cls,title)
+        cl=cls.lower()
+        if "multitasking" in cl:
+            return True
+        if "任务视图" in title or "task view" in title.lower():
+            return True
+        return False
+
+    def show_desktop(self):
+        # Left strip swipe down: the first swipe closes Task View and returns to
+        # the previous window, only the next swipe shows the desktop.
+        now=time.monotonic()
+        opened=self.task_view_open()
+        self.log_note(f"show_desktop tv_state={self.tv_state} fg={self.last_fg[0]!r} "
+                      f"title={self.last_fg[1]!r} open={opened}")
+        if opened or (self.tv_state==1 and now-self.tv_at<10):
+            key_combo(0x1B)
+            self.tv_state=2
+            self.tv_at=now
+            return
+        key_combo(0x5B,0x44)
+        self.tv_state=0
+
+    def handle_cmd(self,parts):
+        cmd=parts[1] if len(parts)>1 else ""
+        try:
+            if cmd=="pageup":
+                key_combo(0x21)
+            elif cmd=="mute":
+                key_combo(0xAD)
+            elif cmd=="zoom" and len(parts)>=5:
+                self.zoom(int(parts[2]),int(parts[3]),int(parts[4]))
+            else:
+                self.log_note(f"unknown cmd {parts}")
+        except Exception as exc:
+            self.log_error(exc)
+
+    def zoom(self,steps,tx=0,ty=0):
+        if not steps:
+            return
+        v=wd.vdd_screen()
+        if not v or not v[3] or (v[2]&4):
+            return
+        rot=wd.orientation(v[0])
+        x,y=tablet_to_vdd(tx,ty)
+        pos=point(v[3],rot,x,y)
+        inject(pos,0x20006,v)
+        u=wd.u
+        u.keybd_event(0x11,0,0,0)
+        try:
+            send_input_ev((120*steps)&0xFFFFFFFF,0x0800)
+        finally:
+            u.keybd_event(0x11,0,2,0)
+        self.log_note(f"zoom steps={steps} tablet=({tx},{ty})")
+
     def session(self):
         proc=None
         last=None
@@ -571,7 +855,7 @@ class Bridge:
                 if self.cancel.is_set():break
                 parts=line.decode("utf-8","replace").split()
                 if not parts:continue
-                if parts[0] in ("G","T"):
+                if parts[0] in ("G","T","C"):
                     self.handle_ctrl(parts)
                     continue
                 if len(parts)!=3:continue
