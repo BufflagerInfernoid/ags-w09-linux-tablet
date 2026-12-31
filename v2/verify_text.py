@@ -44,17 +44,25 @@ def test():
     print("own",own,"fg",ags_text.focused(),"pos",root.winfo_rootx(),root.winfo_rooty(),field.focus_get()==field)
     try:
         assert ags_text.focused()==own and own and field.focus_get()==field
-        print(tablet('~/.local/bin/ags-ctl open; sleep .6; xdotool mousemove 942 316 click 1; sleep .8; cat /run/user/10000/ags-panel'))
+        print(tablet('python3 ~/venus60/v2/tablet_control.py entry; sleep .8; cat /run/user/10000/ags-panel'))
         assert tablet('cat /run/user/10000/ags-panel')=='2'
         assert ags_text.focused()==own and field.focus_get()==field
-        tablet('xdotool search --onlyvisible --name "^AGS Text$" windowactivate --sync; xdotool type --delay 65 AGS42; sleep .3; xdotool search --onlyvisible --name "^AGS Text$" getwindowgeometry')
+        tablet('xdotool type --delay 65 AGS42; sleep .3; xdotool search --onlyvisible --name "^AGS Text$" getwindowgeometry')
         print(tablet('xdotool search --onlyvisible --name "^AGS Text$" getwindowgeometry'))
-        tablet('xdotool mousemove --window $(xdotool search --onlyvisible --name "^AGS Text$" | head -1) 326 39 click 1')
         for i in range(60):
             root.update()
             if field.get()=='AGS42':break
             time.sleep(.03)
         assert field.get()=='AGS42'
+        for stroke,expected in [('BackSpace','AGS4'),('Left Delete','AGS'),('BackSpace','AG')]:
+            assert ags_text.focused()==own
+            tablet('xdotool key --delay 120 '+stroke)
+            for _ in range(50):
+                root.update()
+                if field.get()==expected:break
+                time.sleep(.03)
+            assert field.get()==expected,stroke
+            print(stroke,'ok')
         print('test field matched',True)
     finally:
         tablet('~/.local/bin/ags-ctl hide')

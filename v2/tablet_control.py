@@ -181,6 +181,7 @@ kb=Gio.DBusProxy.new_for_bus_sync(Gio.BusType.SESSION,Gio.DBusProxyFlags.DO_NOT_
     None,kb_name,kb_path,kb_iface,None)
 dismiss=surface("AGS Keyboard Hide")
 dismiss.set_accept_focus(False)
+dismiss.set_focus_on_map(False)
 dismiss_button=btn("收起键盘",lambda:toggle_keyboard(True),"go-down-symbolic")
 dismiss.add(dismiss_button)
 dismiss.connect("size-allocate",lambda w,_:rounded(w,20))
@@ -219,36 +220,110 @@ def start_entry():
     panel.hide()
     ball.hide()
     flag.write_text("2")
-    entry_win.move(240,220)
+    spawn("busctl","--user","call",kb_name,kb_path,kb_iface,"Hide")
+    dismiss.hide()
+    entry_win.move(0,Gdk.Screen.height()-entry_win.get_size()[1])
     entry_win.show_all()
     entry_win.present()
-    entry.grab_focus()
-    spawn("busctl","--user","call",kb_name,kb_path,kb_iface,"Show")
+    entry_win.move(0,Gdk.Screen.height()-entry_win.get_preferred_height()[1])
+    def refocus():
+        if entry_win.get_visible():
+            entry_win.get_window().focus(Gdk.CURRENT_TIME)
 
-def send_entry():
-    if not streaming or not entry.get_text():return
+        return False
+    GLib.timeout_add(450,refocus)
+
+def send_key(key):
+    if not streaming or not entry_win.get_visible():return
     try:
         with socket.socket(socket.AF_UNIX,socket.SOCK_DGRAM) as pipe:
-            pipe.settimeout(.15)
-            pipe.sendto(entry.get_text().encode(),chr(0)+"ags-entry-10000")
-        entry.set_text("")
-        entry.set_placeholder_text("已提交，请查看副屏输入框")
+            pipe.settimeout(.1)
+            pipe.sendto(("@"+key).encode(),chr(0)+"ags-entry-10000")
     except OSError:
-        entry.set_placeholder_text("请在电脑端开启触控")
-        send_button.set_label("需开触控")
+        space.set_label("请开启电脑端触控")
+
+def input_key(widget,event):
+    name=Gdk.keyval_name(event.keyval)
+    key={"BackSpace":"back","Delete":"delete","Return":"enter","KP_Enter":"enter",
+         "Left":"left","Right":"right"}.get(name)
+    if name=="Escape":hide();return True
+    if key:send_key(key);return True
+    if event.state & (Gdk.ModifierType.CONTROL_MASK|Gdk.ModifierType.MOD1_MASK):return True
+    code=Gdk.keyval_to_unicode(event.keyval)
+    if code and chr(code).isprintable():
+        ch=chr(code)
+        if ime.get_active() and ch==' ':send_key("space")
+        elif ime.get_active() and ch.isascii() and ch.isalnum():send_key(ch)
+        else:send_key("text:"+ch)
+    return True
 
 entry_win=surface("AGS Text")
 entry_win.set_type_hint(Gdk.WindowTypeHint.DIALOG)
-entry_row=Gtk.Box(spacing=10,margin=14)
-entry_win.add(entry_row)
-entry=Gtk.Entry()
-entry.set_width_chars(26)
-entry.set_max_length(200)
-entry.set_placeholder_text("先点副屏输入框，再输入文字")
-entry_row.pack_start(entry,True,True,0)
-send_button=btn("发送文字",send_entry)
-entry_row.pack_start(send_button,False,False,0)
-entry_row.pack_start(btn("关闭",lambda:hide()),False,False,0)
+entry_win.connect("key-press-event",input_key)
+entry_win.set_name("usbkeys")
+keys_css=Gtk.CssProvider()
+keys_css.load_from_data(b"""
+#usbkeys {background:#141d2a}
+#usbkeys button {background:#344154;border:0;border-radius:10px;min-height:49px;min-width:0;padding:0;box-shadow:0 2px #0a121f}
+#usbkeys label {font:22px sans-serif;color:#f2f6ff}
+#usbkeys .function {background:#243145}
+#usbkeys .function label {font:18px sans-serif;color:#d1e1fa}
+#usbkeys .accent, #usbkeys button:checked {background:#235d95}
+#usbkeys button:active {background:#4794c1}
+""")
+Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(),keys_css,810)
+deck=Gtk.Grid(column_homogeneous=True,row_homogeneous=True,column_spacing=6,row_spacing=6,margin=8)
+deck.set_size_request(Gdk.Screen.width()-16,-1)
+entry_win.add(deck)
+def keycap(label,x,y,width,callback=None,style="function",toggle=False):
+    b=Gtk.ToggleButton(label=label) if toggle else Gtk.Button(label=label)
+    b.set_can_focus(False)
+    if style:b.get_style_context().add_class(style)
+    if callback:b.connect("clicked",lambda _:callback())
+    deck.attach(b,x,y,width,1)
+    return b
+def type_char(ch):
+    if ime.get_active() and ch.isascii() and ch.isalnum() and not ch.isupper():
+        send_key(ch)
+    elif ime.get_active() and ch==" ":send_key("space")
+    else:send_key("text:"+ch)
+    if caps.get_active():caps.set_active(False)
+def switch_ime():
+    ime.set_active(True)
+    send_key("shift")
+ime=keycap("电脑拼音",0,4,3,toggle=True)
+keycap("中/英",3,4,3,switch_ime)
+space=keycap("空格",6,4,11,lambda:type_char(" "),"")
+keycap("←",17,4,2,lambda:send_key("left"))
+keycap("→",19,4,2,lambda:send_key("right"))
+keycap("收起",21,4,3,lambda:hide())
+keycap("退格",21,0,3,lambda:send_key("back"))
+symbols=keycap("#+=",0,1,2,toggle=True)
+keycap("删除",22,1,2,lambda:send_key("delete"))
+keycap("@",0,2,3,lambda:type_char("@"))
+keycap("回车",21,2,3,lambda:send_key("enter"),"accent")
+caps=keycap("⇧",0,3,4,toggle=True)
+letters=[]
+for row,(offset,chars,alt) in enumerate([(1,"1234567890","!@#$%^&*()"),
+        (2,"qwertyuiop","-=[]\\;',./"),(3,"asdfghjkl","_+{}|:\"<>"),
+        (4,"zxcvbnm,./","~`¥€【】、？！…")]):
+    assert len(chars)==len(alt)
+    for i,(ch,other) in enumerate(zip(chars,alt)):
+        b=keycap(ch,offset+2*i,row,2,style="")
+        b.connect("clicked",lambda button:type_char(button.get_label()))
+        letters.append((b,ch,other))
+def redraw_keys(*_):
+    for b,ch,other in letters:
+        if symbols.get_active():label=other
+        elif caps.get_active():label=ch.upper() if ch.isalpha() else {",":"<",".":">","/":"?"}.get(ch,other)
+        elif ime.get_active():label={",":"，",".":"。"}.get(ch,ch)
+        else:label=ch
+        b.set_label(label)
+    symbols.set_label("ABC" if symbols.get_active() else "#+=")
+    space.set_label("空格选字" if ime.get_active() else "空格")
+ime.connect("toggled",redraw_keys)
+caps.connect("toggled",redraw_keys)
+symbols.connect("toggled",redraw_keys)
 entry_win.connect("delete-event",lambda *_:(hide(),True)[1])
 def toggle_keyboard(hide_only=False):
     if entry_win.get_visible():hide();return
@@ -421,10 +496,11 @@ def hide():
     animation+=1
     if dashboard is not None:dashboard.hide()
     if entry_win.get_visible():
-        entry.set_text("")
-        entry.set_placeholder_text("先点副屏输入框，再输入文字")
+        caps.set_active(False)
+        symbols.set_active(False)
+        space.set_label("空格")
         entry_win.hide()
-        send_button.set_label("发送文字")
+        ime.set_active(False)
         spawn("busctl","--user","call",kb_name,kb_path,kb_iface,"Hide")
     flag.write_text("0")
     panel.hide()
@@ -513,7 +589,7 @@ def sync_edge_panels(live):
     edge_shown=on
     if on:
         wins=[]
-        for args in (("--onlyvisible","--class","^xfce4-panel$"),("--onlyvisible","--name","AGS Orb")):
+        for args in (("--onlyvisible","--class","^xfce4-panel$"),):
             try:wins+=command("xdotool","search",*args).split()
             except Exception:pass
         EDGE_HIDDEN.write_text(" ".join(wins))
@@ -571,6 +647,9 @@ def update():
                 global local_check_busy
                 local_check_busy=False
             background(check_local_mode,local_done)
+    if live and not panel.get_visible() and not entry_win.get_visible() and not (dashboard and dashboard.win.get_visible()):
+        ball.show_all()
+        if ball.get_window():ball.get_window().raise_()
     if panel.get_visible():
         if live and "frames" in state and keyboard.get_label()!="需开启触控":
             note.set_text(f"{state.get('fps',0):.1f} fps   ·   跳过 {state.get('skipped',0)} 帧   ·   {state.get('mbps',0):.1f} Mbps")

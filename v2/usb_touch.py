@@ -383,7 +383,7 @@ def end_multi(now):
 
 def begin_stroke(x, y, now):
     global gest, edge_stroke, blocked, edge_grab
-    if edge_active() and edge_strip(x, y) != "center":
+    if edge_active() and edge_strip(x, y) != "center" and not (x>=1210 and 80<=y<=145):
         st = edge_strip(x, y)
         gest = {"strip": st, "sx": x, "sy": y, "lx": x, "ly": y,
                 "t": now, "acc": 0, "emit_t": now, "fired": False,
@@ -1075,8 +1075,8 @@ class Bridge:
                     if parts[0]=="K":
                         if self.forward_touch and len(parts)==2 and not self.cancel.is_set():
                             try:
-                                from ags_text import deliver
-                                self.status="已发送到副屏" if deliver(base64.b64decode(parts[1],validate=True).decode()) else "请先聚焦副屏输入框"
+                                from ags_text import input_packet
+                                self.status="已发送到副屏" if input_packet(base64.b64decode(parts[1],validate=True).decode()) else "请先聚焦副屏输入框"
                             except Exception:self.status="输入未发送"
                         continue
                     if parts[0] in ("G","T","C","E"):

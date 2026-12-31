@@ -36,3 +36,22 @@ def deliver(text):
     events=[Event(1,Data(key=Key(0,unit,f,0,0))) for unit in (W.WORD*(len(data)//2)).from_buffer_copy(data) for f in (4,6)]
     if wd.u.GetForegroundWindow()!=h:return False
     return wd.u.SendInput(len(events),(Event*len(events))(*events),c.sizeof(Event))==len(events)
+
+def input_packet(packet):
+    if not packet.startswith('@'):
+        return False
+    if packet.startswith('@text:'):
+        return deliver(packet[6:])
+    name=packet[1:]
+    allowed={'back':8,'delete':46,'enter':13,'left':37,'right':39,'shift':0x10,'space':32}
+    vk=allowed.get(name)
+    if len(name)==1 and name.isascii() and name.isalnum():
+        vk=ord(name.upper())
+    if not vk:return False
+    u=wd.u
+    h=focused()
+    if not h or any(u.GetAsyncKeyState(i)&0x8000 for i in (16,17,18,91,92)):return False
+    ext=int(vk in (37,39,46))
+    scan=u.MapVirtualKeyW(vk,0)
+    pair=(Event*2)(*[Event(1,Data(key=Key(vk,scan,ext|f,0,0))) for f in (0,2)])
+    return u.GetForegroundWindow()==h and u.SendInput(2,pair,c.sizeof(Event))==2
