@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=电脑监看
+Comment=查看电脑负载和 USB 连接状态
+Exec=/usr/sbin/python3 /home/user/venus60/v2/tablet_control.py monitor
+Icon=utilities-system-monitor
+Terminal=false
+Categories=System;Monitor;

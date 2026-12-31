@@ -459,6 +459,21 @@ def show_page(name):
     stack.set_visible_child_name(name)
 ball=surface("AGS Orb")
 ball.set_accept_focus(False)
+ball.set_focus_on_map(False)
+def independent_keys():
+    try:return '@ags-fullkeys-'+str(__import__('os').getuid()) in pathlib.Path('/proc/net/unix').read_text()
+    except OSError:return False
+def sync_orb():
+    visible=not (panel.get_visible() or entry_win.get_visible() or
+                 (dashboard and dashboard.win.get_visible()) or independent_keys())
+    if not visible:
+        if ball.get_visible():ball.hide()
+        return
+    if not ball.get_visible() or not ball.get_mapped():
+        ball.move(Gdk.Screen.width()-65,85)
+        ball.show_all()
+        ball.queue_draw()
+    if streaming and ball.get_window():ball.get_window().raise_()
 orb=btn("",lambda:open_panel(),"open-menu-symbolic")
 orb.set_name("orb")
 orb.set_size_request(54,54)
@@ -486,8 +501,8 @@ def restore_viewer(serial):
         docks=command("xdotool","search","--onlyvisible","--class","^Xfce4-panel$").split()
         if not any(int(x) in stack[stack.index(int(viewer))+1:] for x in docks):return
         if animation!=serial or flag.read_text()!=expected:return
-        command("xdotool","windowstate","--remove","FULLSCREEN",viewer,
-                "windowstate","--add","FULLSCREEN",viewer)
+        command("xdotool","windowraise",viewer)
+        GLib.idle_add(sync_orb)
     background(repair,lambda _:None)
     return False
 
@@ -504,8 +519,7 @@ def hide():
         spawn("busctl","--user","call",kb_name,kb_path,kb_iface,"Hide")
     flag.write_text("0")
     panel.hide()
-    ball.show_all()
-    ball.move(Gdk.Screen.width()-65,85)
+    sync_orb()
     if streaming:GLib.timeout_add(180,restore_viewer,animation)
 def open_panel(name="控制中心"):
     global frost,animation
@@ -582,8 +596,10 @@ def check_local_mode():
 edge_shown=EDGE_HIDDEN.exists() and bool(EDGE_HIDDEN.read_text().strip())
 def sync_edge_panels(live):
     global edge_shown
-    on=live and leased()
-    if not on and EDGE_FLAG.exists() and EDGE_FLAG.read_text().strip()=="1" and not leased():
+    # XFWM can stack its docks above a fullscreen client even after windowraise.
+    # Use the existing receiver recovery list in both viewer modes.
+    on=live and not local_flag.exists()
+    if EDGE_FLAG.exists() and EDGE_FLAG.read_text().strip()=="1" and not leased():
         EDGE_FLAG.write_text("0")
     if on==edge_shown:return
     edge_shown=on
@@ -628,7 +644,7 @@ def update():
         last_viewer_pid=pid
         usb.set_label("断开副屏" if live else "连接电脑")
         hide()
-        ball.present()
+        ball.queue_draw()
     elif live and pid>0 and last_viewer_pid and pid!=last_viewer_pid:
         # view_sync was replaced while streaming stayed True: XFCE panels may cover it again.
         last_viewer_pid=pid
@@ -647,16 +663,15 @@ def update():
                 global local_check_busy
                 local_check_busy=False
             background(check_local_mode,local_done)
-    if live and not panel.get_visible() and not entry_win.get_visible() and not (dashboard and dashboard.win.get_visible()):
-        ball.show_all()
-        if ball.get_window():ball.get_window().raise_()
+    sync_orb()
     if panel.get_visible():
         if live and "frames" in state and keyboard.get_label()!="需开启触控":
             note.set_text(f"{state.get('fps',0):.1f} fps   ·   跳过 {state.get('skipped',0)} 帧   ·   {state.get('mbps',0):.1f} Mbps")
         info.set_text(time.strftime("%H:%M")+"   "+power+"   "+("USB 副屏" if streaming else "本机桌面"))
     return True
 def dispatch(key):
-    if key=="entry":open_entry()
+    if key in ("keys-open","keys-closed"):sync_orb()
+    elif key=="entry":open_entry()
     elif key=="hide":hide()
     elif key=="usb":
         if not panel.get_visible():open_panel()

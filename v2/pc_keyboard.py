@@ -260,11 +260,15 @@ def tablet():
     win.present()
     GLib.timeout_add(300,tick)
     threading.Thread(target=connect,daemon=True).start()
-    orb=sp.run(['xdotool','search','--onlyvisible','--name','^AGS Orb$'],capture_output=True,text=True).stdout.split()
-    for wid in orb:sp.run(['xdotool','windowunmap',wid])
+    def notify_shell(action):
+        with socket.socket(socket.AF_UNIX,socket.SOCK_DGRAM) as signal:
+            try:signal.sendto(action,chr(0)+'ags-control-'+str(os.getuid()))
+            except OSError:pass
+    notify_shell(b'keys-open')
     try:Gtk.main()
     finally:
-        for wid in orb:sp.run(['xdotool','windowmap',wid])
+        listener.close()
+        notify_shell(b'keys-closed')
 
 if __name__=='__main__':
     if sys.argv[1:]==['relay']:relay()

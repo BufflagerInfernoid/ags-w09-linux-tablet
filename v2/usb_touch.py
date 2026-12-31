@@ -434,7 +434,7 @@ def move_stroke(x, y, now):
                 gest["fired"] = True
     else:
         gest["acc"] += dy if st == "right" else dx
-        if st == "right" and gest["maxd"] < CFG["tap_slop"]:
+        if st in ("top","right") and gest["maxd"] < CFG["tap_slop"]:
             return
         # Wheel feel: no dead zone, flush every 12 ms or 8 px so the scroll
         # tracks the finger instead of lagging behind it.
@@ -458,6 +458,22 @@ def check_long_press(now):
         gest["acc"] = 0
 
 
+def flush_top_tap(now):
+    global top_tap_at
+    if not top_tap_at:return
+    if not edge_active() or typing() or multi is not None:
+        top_tap_at=0.0
+        return
+    if gest is not None:
+        if gest["strip"]!="top" or gest["maxd"]>=CFG["tap_slop"] or gest["fired"]:
+            top_tap_at=0.0
+        return
+    if now-top_tap_at>=.38:
+        top_tap_at=0.0
+        if EDGE_TARGET.exists() and EDGE_TARGET.read_text().strip()=="video" and streaming():
+            ctrl("C playpause")
+
+
 def end_stroke(x, y, now):
     global gest, edge_stroke, top_tap_at, left_tap_at, last_edge_on, blocked, edge_grab
     if gest is not None:
@@ -466,8 +482,8 @@ def end_stroke(x, y, now):
         dur = now - gest["t"]
         dbg_line(f"end_stroke strip={st} moved={moved} dur={dur:.3f} "
                  f"dt_top={now-top_tap_at:.3f} dt_left={now-left_tap_at:.3f} xy={x},{y}")
-        if st == "top" and not gest["fired"] and moved < 28 and dur < .6:
-            if now - top_tap_at < .6:
+        if st == "top" and not gest["fired"] and max(moved,gest["maxd"]) < CFG["tap_slop"] and dur < .6:
+            if top_tap_at and gest["t"] - top_tap_at < .38:
                 tgt = EDGE_TARGET.read_text().strip() if EDGE_TARGET.exists() else "volume"
                 tgt = "video" if tgt == "volume" else "volume"
                 EDGE_TARGET.write_text(tgt)
@@ -475,6 +491,8 @@ def end_stroke(x, y, now):
                 top_tap_at = 0.0
             else:
                 top_tap_at = now
+        elif st == "top":
+            top_tap_at=0.0
         elif st == "right":
             act=right_tap(gest["sy"],gest["maxd"],dur,CFG)
             if act:ctrl("C "+act)
@@ -526,6 +544,7 @@ while True:
         if edge_enabled():
             try:os.utime(EDGE_FLAG,None)
             except OSError:pass
+    flush_top_tap(now)
     edge_on = edge_enabled()
     if edge_on != last_edge_on:
         last_edge_on = edge_on
@@ -548,11 +567,11 @@ while True:
             blocked=edge_stroke=edge_grab=left_button=False
             emit_pt((px,py),0,now)
         while x.XPending(d):x.XNextEvent(d,evp)
-        select.select([fd,keys],[],[],.03)
+        select.select([fd,keys,0],[],[],.03)
         continue
     check_long_press(now)
     if x.XPending(d) == 0:
-        select.select([fd], [], [], .05)
+        select.select([fd,0], [], [], .05)
         if now - stamp > .5:
             out = 0 if (blocked or edge_stroke) else (1 if (touches or left_button) else 0)
             emit_pt((px, py), out, now)
@@ -814,6 +833,7 @@ class Bridge:
             # A strip was pressed: get the pointer onto the secondary screen
             # before any scrolling starts.
             if parts[1:2]==["right"]:self.right_acc=0
+            if parts[1:2]==["top"]:self.top_acc=0
             self.ensure_cursor_in_vdd()
             return
         if parts[0]=="T":
@@ -969,6 +989,8 @@ class Bridge:
                     self.log_note("page skipped: focus outside target")
                     return
                 key_combo(0x21 if cmd=="pageup" else 0x22)
+            elif cmd=="playpause":
+                if self.edge_target=="video":key_combo(0xB3)
             elif cmd=="mute":
                 key_combo(0xAD)
             elif cmd=="zoom" and len(parts)>=5:
@@ -1044,13 +1066,24 @@ class Bridge:
         try:
             proc=sp.Popen(SSH,stdin=sp.PIPE,stdout=sp.PIPE,stderr=sp.DEVNULL,creationflags=sp.CREATE_NO_WINDOW)
             from ags_audio import muted
-            feedback_at=0
+            audio_stop=threading.Event()
+            def audio_feedback():
+                previous=None
+                heartbeat=0
+                while not audio_stop.is_set() and not self.cancel.is_set():
+                    value=muted()
+                    now=time.monotonic()
+                    if value!=previous or now>=heartbeat:
+                        try:
+                            proc.stdin.write(b"1" if value else b"0")
+                            proc.stdin.flush()
+                        except (OSError,ValueError):return
+                        previous=value
+                        heartbeat=now+1
+                    audio_stop.wait(.10)
+            threading.Thread(target=audio_feedback,daemon=True).start()
             fd=proc.stdout.fileno()
             while not self.cancel.is_set():
-                if time.monotonic()>=feedback_at:
-                    feedback_at=time.monotonic()+.75
-                    proc.stdin.write(b"1" if muted() else b"0")
-                    proc.stdin.flush()
                 if not c.windll.kernel32.PeekNamedPipe(
                     c.c_void_p(msvcrt.get_osfhandle(fd)),
                     None,0,None,c.byref(available:=W.DWORD()),None):
@@ -1099,6 +1132,7 @@ class Bridge:
                     pending=None
                 self.note_latency(time.monotonic()-started)
         finally:
+            if proc:audio_stop.set()
             self.release(state["last"],state["layout"])
             if proc and proc.poll() is None:
                 proc.terminate()
