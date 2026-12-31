@@ -302,14 +302,6 @@ def end_stroke(x, y, now):
                 top_tap_at = 0.0
             else:
                 top_tap_at = now
-        elif st == "left" and moved < 28 and now - gest["t"] < .6:
-            if now - left_tap_at < .6:
-                EDGE_FLAG.unlink(missing_ok=True)
-                last_edge_on = False
-                ctrl("T edge_off")
-                left_tap_at = 0.0
-            else:
-                left_tap_at = now
         gest = None
         edge_stroke = True
     emit_pt((x, y), 0, now)
@@ -454,6 +446,8 @@ class Bridge:
         self.cancel=threading.Event()
         self.forward_touch=forward_touch
         self.edge_target="volume"
+        self.right_acc=self.bottom_acc=self.top_acc=0
+        self.wheel_at=self.top_at=0.0
         self.status="正在连接触控…"
         self.last_error=""
         self._log_at=0.0
@@ -478,7 +472,8 @@ class Bridge:
 
     def stop(self):
         self.cancel.set()
-        self.thread.join(.4)
+        if threading.current_thread() is not self.thread:
+            self.thread.join(.4)
 
     def release(self,last,layout):
         try:
@@ -513,22 +508,46 @@ class Bridge:
             if parts[2]=="up":key_combo(0x5B,0x09)
             elif parts[2]=="down":key_combo(0x5B,0x44)
         elif kind in ("right","bottom"):
+            now=time.monotonic()
+            attr=kind+"_acc"
+            if now-self.wheel_at>0.25:
+                setattr(self,attr,0)
+            self.wheel_at=now
             delta=int(parts[2])
-            steps=min(4,max(1,abs(delta)//16))
+            # Windows wheel goes to window under cursor: place cursor on VDD if
+            # it currently sits outside the secondary screen (e.g. main screen).
+            try:
+                v=wd.vdd_screen()
+                if v and v[3] and not (v[2]&4):
+                    left,top,w,h,_=v[3]
+                    pt=W.POINT()
+                    wd.u.GetCursorPos(c.byref(pt))
+                    if not (left<=pt.x<left+w and top<=pt.y<top+h):
+                        wd.u.SetCursorPos(int(left+w*0.5),int(top+h*0.5))
+            except Exception:
+                pass
+            acc=getattr(self,attr)+delta
+            notches=max(-4,min(4,int(acc/40)))
+            setattr(self,attr,acc-notches*40)
+            if not notches:return
             if kind=="right":
-                data=(-120*steps if delta>0 else 120*steps)&0xFFFFFFFF
-                send_input_ev(data,0x0800)
+                data=(-120*notches)&0xFFFFFFFF;flags=0x0800
             else:
-                data=(120*steps if delta>0 else -120*steps)&0xFFFFFFFF
-                send_input_ev(data,0x1000)
+                data=(120*notches)&0xFFFFFFFF;flags=0x1000
+            send_input_ev(data,flags)
         elif kind=="top":
-            delta=int(parts[2])
-            steps=min(6,max(1,abs(delta)//14))
+            now=time.monotonic()
+            if now-self.top_at>0.3:self.top_acc=0
+            self.top_at=now
+            self.top_acc+=int(parts[2])
+            steps=max(-8,min(8,int(self.top_acc/18)))
+            self.top_acc-=steps*18
+            if not steps:return
             if self.edge_target=="volume":
-                vk=0xAF if delta>0 else 0xAE
+                vk=0xAF if steps>0 else 0xAE
             else:
-                vk=0x27 if delta>0 else 0x25
-            for _ in range(steps):key_combo(vk)
+                vk=0x27 if steps>0 else 0x25
+            for _ in range(abs(steps)):key_combo(vk)
 
     def session(self):
         proc=None
@@ -564,7 +583,7 @@ class Bridge:
                         last=None
                         armed=True
                         layout=None
-                        if not self.cancel.is_set() and self.status!="触控暂不可用 · 松开重触":
+                        if not self.cancel.is_set() and self.forward_touch and self.status!="触控暂不可用 · 松开重触":
                             self.status="已开启 · 单指触控"
                         continue
                     if not armed:continue

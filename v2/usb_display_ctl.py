@@ -142,45 +142,22 @@ def run_gui():
     status.pack(fill="x", pady=(16, 4))
     detail = tk.Label(frm, text="正在请求电脑端后台服务…", bg="#f3f4f6", fg="#6b7280", anchor="w", justify="left", wraplength=405)
     detail.pack(fill="x", pady=(0, 8))
-    from usb_touch import Bridge
-    bridge = None
     enabled = tk.BooleanVar(value=False)
     edge = tk.BooleanVar(value=False)
 
-    def stop_bridge():
-        nonlocal bridge
-        if bridge:
-            bridge.stop()
-            bridge = None
-
-    def disable_touch():
-        enabled.set(False)
-        edge.set(False)
-        stop_bridge()
-        touch_status.configure(text="已关闭")
-
-    def sync_bridge():
-        nonlocal bridge
-        if ui["state"] != "running" or (not enabled.get() and not edge.get()):
-            stop_bridge()
-            touch_status.configure(text="已关闭")
-            return
-        if bridge is None:
-            bridge = Bridge(forward_touch=enabled.get())
-        else:
-            bridge.forward_touch = enabled.get()
-        touch_status.configure(text=bridge.status)
-
     def toggle_touch():
-        sync_bridge()
+        on = enabled.get() and ui["state"] == "running"
+        try:
+            api("/touch/on" if on else "/touch/off", "POST")
+        except Exception as e:
+            touch_status.configure(text="设置失败：" + str(e)[:30])
 
     def toggle_edge():
         on = edge.get() and ui["state"] == "running"
         try:
             api("edge-mode/" + ("on" if on else "off"), "POST")
-        except Exception:
-            pass
-        sync_bridge()
+        except Exception as e:
+            touch_status.configure(text="设置失败：" + str(e)[:30])
 
     row = tk.Frame(frm, bg="#f3f4f6")
     row.pack(fill="x", pady=6)
@@ -227,14 +204,13 @@ def run_gui():
         toggle.configure(state="normal" if stt == "running" else "disabled")
         edge_toggle.configure(state="normal" if stt == "running" else "disabled")
         if stt == "running":
-            want_edge = bool(st.get("edge_mode"))
-            if edge.get() != want_edge:
-                edge.set(want_edge)
-            sync_bridge()
-            if bridge and not bridge.thread.is_alive():
-                enabled.set(False)
-        elif bridge or edge.get():
-            disable_touch()
+            enabled.set(bool(st.get("touch_mode")))
+            edge.set(bool(st.get("edge_mode")))
+            touch_status.configure(text=st.get("touch_status") or "已关闭")
+        else:
+            enabled.set(False)
+            edge.set(False)
+            touch_status.configure(text="已关闭")
         mini.configure(text="断开副屏" if stt in ("running","reconnecting") else "连接副屏" if stt in ("idle","error") else "处理中",
                        bg=color_for(stt))
         dot.configure(fg=color_for(stt))
@@ -264,15 +240,12 @@ def run_gui():
             status.configure(text="副屏未开启", fg="#374151")
             detail.configure(text=msg)
             btn.configure(text="开启副屏", state="normal", bg="#2563eb", activebackground="#1d4ed8")
-        if ui["stop_after"] and stt in ("idle",) and not compact.winfo_viewable():
-            root.after(150, root.destroy)
 
     def poll():
         try:
             st = alive()
             if st is None:
                 alive_counter[0] += 1
-                disable_touch()
                 if alive_counter[0] > 8:
                     ui["state"] = "error"
                     status.configure(text="后台服务未响应", fg="#b91c1c")
@@ -326,7 +299,6 @@ def run_gui():
             pass
 
     def on_button():
-        disable_touch()
         s = ui["state"]
         if ui["busy"]:
             return
@@ -334,19 +306,20 @@ def run_gui():
             do_start()
         elif s in ("running", "starting", "reconnecting"):
             ui["busy"] = True
-            ui["stop_after"] = not compact.winfo_viewable()
             btn.configure(state="disabled", text="正在关闭…")
             try:
                 api("/stop", "POST")
             except Exception as e:
                 detail.configure(text="关闭请求发送失败：" + str(e))
             ui["busy"] = False
+        elif s == "stopping":
+            detail.configure(text="正在关闭副屏并恢复桌面，请稍候几秒再点连接。")
 
     def on_close():
-        disable_touch()
         s = ui["state"]
         if s in ("running", "starting", "reconnecting", "stopping"):
-            if not messagebox.askyesno("USB 副屏", "要断开平板并收起虚拟副屏吗？"):
+            if not messagebox.askyesno("USB 副屏", "要断开平板并收起虚拟副屏吗？（选「否」仅关闭此窗口）"):
+                root.destroy()
                 return
             try:
                 api("/stop", "POST")
@@ -359,8 +332,6 @@ def run_gui():
     root.after(150, do_start)
     root.after(700, poll)
     root.mainloop()
-    if bridge:
-        bridge.stop()
     return 0
 
 

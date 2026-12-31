@@ -64,7 +64,8 @@ def _ensure_remote():
         "export XDG_RUNTIME_DIR=/run/user/10000 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/10000/bus; "
         "systemctl --user start usb-display-receiver.service || exit 11; "
         "i=0; while [ $i -lt 60 ]; do "
-        "grep -q '\"state\": \"waiting\"' /run/user/10000/usb-display/receiver.state 2>/dev/null && exit 0; "
+        "if grep -q '\"state\": \"waiting\"' /run/user/10000/usb-display/receiver.state 2>/dev/null || "
+        "grep -q '\"state\": \"holding\"' /run/user/10000/usb-display/receiver.state 2>/dev/null; then exit 0; fi; "
         "i=$((i+1)); sleep 0.25; done; "
         "echo RECEIVER_TIMEOUT >&2; cat /run/user/10000/usb-display/receiver.state >&2; exit 12"
     )
@@ -98,6 +99,8 @@ class Agent:
         self.cancel = None
         self.stopping = False
         self.edge_mode = False
+        self.touch_requested = False
+        self.bridge = None
 
     def _set(self, state, message):
         with self.lock:
@@ -117,6 +120,8 @@ class Agent:
                 "since": self.since,
                 "engine_pid": self.proc.pid if self.proc is not None else None,
                 "edge_mode": self.edge_mode,
+                "touch_mode": bool(self.touch_requested),
+                "touch_status": (self.bridge.status if self.bridge is not None else "已关闭"),
             }
         es = read_engine_state()
         if es and self.proc is not None and es.get("pid") == self.proc.pid:
@@ -126,6 +131,42 @@ class Agent:
             if es.get("state") == "reconnecting":
                 d["state"] = "reconnecting"
         return d
+
+    def sync_bridge(self):
+        # Bridge lives in the resident agent, not in the GUI window, so edge
+        # gestures keep working when GUI is closed or started from tablet, and
+        # there is never more than one Bridge/SOURCE.
+        with self.lock:
+            active = self.state in ("running", "reconnecting") and (self.edge_mode or self.touch_requested)
+            want_touch = self.touch_requested
+            b = self.bridge
+        if active:
+            if b is None or not b.thread.is_alive():
+                try:
+                    from usb_touch import Bridge
+                    nb = Bridge(forward_touch=want_touch)
+                    with self.lock:
+                        if self.bridge is b:
+                            self.bridge = nb
+                        else:
+                            nb.stop()
+                except Exception as e:
+                    log.exception("bridge spawn failed")
+            else:
+                b.forward_touch = want_touch
+                if not want_touch:
+                    b.status = "全屏鼠标 · 手势已开启" if self.edge_mode else "已关闭"
+        elif b is not None:
+            b.stop()
+            with self.lock:
+                if self.bridge is b:
+                    self.bridge = None
+
+    def set_touch(self, on):
+        self.touch_requested = bool(on)
+        self.sync_bridge()
+        log.info("touch_requested=%s", self.touch_requested)
+        return True, ("平板触控已开启" if on else "平板触控已关闭")
 
     def set_edge(self, on):
         cmd = ("touch /run/user/10000/ags-edge-mode" if on else
@@ -141,6 +182,7 @@ class Agent:
             return False, f"设置全屏鼠标失败: {e}"
         self.edge_mode = bool(on)
         log.info("edge-mode=%s", self.edge_mode)
+        self.sync_bridge()
         return True, "全屏鼠标已开启" if on else "全屏鼠标已关闭"
 
     def start(self):
@@ -153,6 +195,7 @@ class Agent:
             self.message = "正在唤醒平板接收端…"
             self.since = time.time()
             self.stopping = False
+            self.touch_requested = False
             cancel = threading.Event()
             self.cancel = cancel
         threading.Thread(target=self._start_worker, args=(cancel,), daemon=True, name="start-worker").start()
@@ -182,6 +225,7 @@ class Agent:
                 self.message = "副屏正在连接…"
                 self.since = time.time()
                 log.info("engine spawned pid=%s", proc.pid)
+            self.sync_bridge()
             rc = proc.wait()
             log.info("engine pid=%s exited rc=%s", proc.pid, rc)
             es = read_engine_state() or {}
@@ -198,6 +242,12 @@ class Agent:
                     self.message = es.get("message") or f"引擎异常退出 (代码 {rc})"
                 self.stopping = False
                 self.since = time.time()
+            self.touch_requested = False
+            had_edge = self.edge_mode
+            self.edge_mode = False
+            self.sync_bridge()
+            if had_edge:
+                self.set_edge(False)
             try:
                 import win32_display as wd
                 if wd.PENDING.exists():
@@ -227,7 +277,11 @@ class Agent:
                 self.since = time.time()
                 return self.status()
             self.stopping = True
-            if self.edge_mode:
+            self.touch_requested = False
+            had_edge = self.edge_mode
+            self.edge_mode = False
+            self.sync_bridge()
+            if had_edge:
                 self.set_edge(False)
             if self.cancel is not None:
                 self.cancel.set()
@@ -327,6 +381,9 @@ class Handler(BaseHTTPRequestHandler):
                     self._json(404, {"ok": False}); return
                 ok, msg = AGENT.set_edge(on)
                 self._json(200 if ok else 500, {"ok": ok, "message": msg, "edge_mode": AGENT.edge_mode})
+            elif path in ("/touch/on", "/touch/off"):
+                ok, msg = AGENT.set_touch(path.endswith("/on"))
+                self._json(200 if ok else 500, {"ok": ok, "message": msg, "touch_mode": AGENT.touch_requested})
             elif path=="/reconnect":
                 proc=AGENT.proc
                 if proc and proc.poll() is None:

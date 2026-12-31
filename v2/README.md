@@ -152,3 +152,10 @@ Windows 桌面「USB 副屏」 / USB-Display.cmd
   - 左竖条上滑 >60px → Win+Tab；下滑 >60px → Win+D；双击左竖条退出全屏鼠标。
   - 上滑条左右滑 → 音量（VK_VOLUME_UP/DOWN）或视频进度（左右方向键）；**双击上滑条**切换两种模式（`EDGE_TARGET` 文件 `volume`/`video`）。
 - **关键坑**：SOURCE stdout 返回 bytes，Bridge 解析 `parts` 前必须 `line.decode(...)`；RawTouch 抬起是 `et==24`；SOURCE 批量事件须逐事件驱动，否则快速滑动的移动和抬起在同一批会被合并丢失。
+
+### 2026-12-31 稳定性修正（Bridge 收归常驻代理）
+
+- **Bridge 归属 `usb_display_agent.py`**：GUI 不再持有 Bridge，只发 `POST /touch/on|off` 与 `POST /edge-mode/on|off` 命令并从 `/status`（`touch_mode`/`edge_mode`/`touch_status`）同步勾选状态。这样关控制窗、从平板端开启全屏鼠标都能正常注入手势，且全局只有 1 个 Bridge/SOURCE。触控默认关闭（`/start` 重置 `touch_requested=False`）；停止副屏自动关闭两者并恢复 XFCE 面板。
+- **控制窗停止后不再自动关闭**：去掉 `stop_after` 自动 `root.destroy()`；`stopping` 时主按钮禁用并提示稍候。`_ensure_remote()` 接受 `waiting` 或 `holding` 状态。
+- **右滑/下滚滚轮**：Windows 滚轮发给光标所在窗口，注入前若光标不在 VDD 内则 `SetCursorPos` 到 VDD 中心（实测从主屏移到 `(1270,2000)`）；增量按 40px 累积成 1 格 `WHEEL_DELTA=120`（跨 0.25s 清空累积），避免小碎块和反向抖动。
+- 已移除易误触的「双击左竖条退出」（实测用户点击左边缘两次被误判退出）；退出走 PC 勾选、平板控制中心或悬浮球。
