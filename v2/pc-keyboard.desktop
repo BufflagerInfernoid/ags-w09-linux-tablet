@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=全屏键盘
+Exec=/usr/sbin/systemd-run --user --collect --unit=ags-full-keys --setenv=DISPLAY=:0 /usr/sbin/python3 /home/user/venus60/v2/pc_keyboard.py
+Icon=input-keyboard
+Terminal=false
+Categories=Utility;

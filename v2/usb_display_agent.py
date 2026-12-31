@@ -227,6 +227,9 @@ class Agent:
 
     def start(self,retry=False):
         with self.lock:
+            if getattr(self,"keyboard",None):
+                self.keyboard.terminate()
+                self.keyboard=None
             if retry and not self.want:return self.status()
             if self.cleanup:
                 self.want=True
@@ -416,7 +419,14 @@ class Handler(BaseHTTPRequestHandler):
             if n:
                 self.rfile.read(n)
             path = self.path.split("?", 1)[0]
-            if path.startswith("/action/"):
+            if path=="/keyboard":
+                if self.client_address[0]!="172.16.42.1" or self.headers.get("X-AGS-Action")!="1":
+                    self._deny()
+                    return
+                from pc_keyboard import host
+                ok=host(AGENT)
+                self._json(200 if ok else 409,{"ok":ok})
+            elif path.startswith("/action/"):
                 if self.headers.get("X-AGS-Action")!="1":
                     self._deny()
                     return
