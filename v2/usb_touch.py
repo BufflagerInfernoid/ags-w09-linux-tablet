@@ -6,6 +6,7 @@ import pathlib
 import subprocess as sp
 import threading
 import msvcrt
+import os
 import time
 import urllib.request
 import win32_display as wd
@@ -114,17 +115,33 @@ def touch_calibration():
 
 CAL = touch_calibration()
 DBG = pathlib.Path("/home/user/venus60/logs/touch-source.log")
+DBG_HANDLE = None
+DBG_LINES = 0
 
 
 def dbg_line(msg):
+    # Keep the log file open: reopening it for every touch update cost a few
+    # syscalls per event and showed up as input lag.
+    global DBG_HANDLE, DBG_LINES
     try:
-        DBG.parent.mkdir(parents=True, exist_ok=True)
-        if DBG.exists() and DBG.stat().st_size > 65536:
+        if DBG_HANDLE is None:
+            DBG.parent.mkdir(parents=True, exist_ok=True)
+            if DBG.exists() and DBG.stat().st_size > 65536:
+                DBG.write_text("")
+            DBG_HANDLE = DBG.open("a", encoding="utf-8", buffering=1)
+        DBG_HANDLE.write(f"{time.strftime('%H:%M:%S')} {msg}\n")
+        DBG_LINES += 1
+        if DBG_LINES % 256 == 0 and DBG_HANDLE.tell() > 65536:
+            DBG_HANDLE.close()
+            DBG_HANDLE = None
             DBG.write_text("")
-        with DBG.open("a", encoding="utf-8") as f:
-            f.write(f"{time.strftime('%H:%M:%S')} {msg}\n")
     except OSError:
-        pass
+        try:
+            if DBG_HANDLE is not None:
+                DBG_HANDLE.close()
+        except Exception:
+            pass
+        DBG_HANDLE = None
 
 
 dbg_line(f"start screen={SW}x{SH} cal={CAL} mask={RAW_EVENTS}")
@@ -194,6 +211,7 @@ EDGE_ACTIVE = pathlib.Path("/run/user/10000/ags-edge-active")
 # Inner 1152x720 video rect matches view_fast.c glViewport(64,40,1152,720).
 IX0, IX1, IY0, IY1 = 64, 1216, 40, 760
 blocked = False
+pending_move = None
 touches = set()
 tpos = {}
 tstart = {}
@@ -362,6 +380,9 @@ def begin_stroke(x, y, now):
         edge_grab = True
         blocked = False
         set_edge_active(st, x, y)
+        # Tell the host that a strip was pressed, so it can place the pointer
+        # on the secondary screen before any scrolling starts.
+        ctrl("E " + st)
         dbg_line(f"gesture start strip={st} at {x},{y}")
         return
     edge_stroke = False
@@ -454,13 +475,33 @@ def end_stroke(x, y, now):
 
 
 def emit_pt(pt, out, now):
-    global stamp, emitted
-    if emitted is not None and out == emitted[0] and (out != 1 or pt == (emitted[1], emitted[2])) and now - stamp <= .5:
+    # Pointer moves are coalesced per event batch: only the newest position is
+    # sent, which cuts the IPC traffic and lets the cursor catch up faster.
+    global stamp, emitted, pending_move
+    if out == 1:
+        if pending_move is not None and pending_move[0] == pt:
+            return
+        pending_move = (pt, now)
+        return
+    flush_move(now)
+    if emitted is not None and out == emitted[0] and now - stamp <= .5:
         return
     dbg_line(f"emit out={out} pt={pt} gest={gest['strip'] if gest else '-'} blocked={blocked}")
     print(out, pt[0], pt[1], flush=True)
     stamp = now
     emitted = (out, pt[0], pt[1])
+
+
+def flush_move(now):
+    global stamp, emitted, pending_move
+    if pending_move is None:
+        return
+    pt, when = pending_move
+    pending_move = None
+    dbg_line(f"emit out=1 pt={pt} gest={gest['strip'] if gest else '-'} blocked={blocked}")
+    print(1, pt[0], pt[1], flush=True)
+    stamp = when
+    emitted = (1, pt[0], pt[1])
 
 
 while True:
@@ -561,6 +602,7 @@ while True:
                 px = max(0, min(SW - 1, qx.value))
                 py = max(0, min(SH - 1, qy.value))
             move_stroke(px, py, now)
+    flush_move(now)
 
 clear_edge_active()
 """
@@ -660,6 +702,12 @@ class Bridge:
         self.tv_state=0
         self.tv_at=0.0
         self.last_fg=("", "")
+        self.layout=None
+        self.layout_at=0.0
+        self.lat_sum=0.0
+        self.lat_max=0.0
+        self.lat_n=0
+        self.lat_log_at=0.0
         self.thread=threading.Thread(target=self.run,daemon=True)
         self.thread.start()
 
@@ -700,6 +748,11 @@ class Bridge:
         if parts[0]=="C":
             self.handle_cmd(parts)
             return
+        if parts[0]=="E":
+            # A strip was pressed: get the pointer onto the secondary screen
+            # before any scrolling starts.
+            self.ensure_cursor_in_vdd()
+            return
         if parts[0]=="T":
             t=parts[1] if len(parts)>1 else ""
             if t=="edge_off":
@@ -733,7 +786,7 @@ class Bridge:
             # Windows wheel goes to window under cursor: place cursor on VDD if
             # it currently sits outside the secondary screen (e.g. main screen).
             try:
-                v=wd.vdd_screen()
+                v,rot=self.vdd_layout()
                 if v and v[3] and not (v[2]&4):
                     left,top,w,h,_=v[3]
                     pt=W.POINT()
@@ -764,6 +817,49 @@ class Bridge:
             else:
                 vk=0x27 if steps>0 else 0x25
             for _ in range(abs(steps)):key_combo(vk)
+
+    def vdd_layout(self,max_age=2.0):
+        # EnumDisplayDevices/EnumDisplaySettings are expensive; the wheel path
+        # used to call them for every single wheel event.
+        now=time.monotonic()
+        if self.layout is not None and now-self.layout_at<max_age:
+            return self.layout
+        v=wd.vdd_screen()
+        rot=wd.orientation(v[0])
+        self.layout=(v,rot)
+        self.layout_at=now
+        return self.layout
+
+    def ensure_cursor_in_vdd(self):
+        # Move the pointer onto the secondary screen once, when the strip is
+        # pressed, instead of yanking it in the middle of a scroll.
+        try:
+            v,rot=self.vdd_layout()
+            if not v or not v[3] or (v[2]&4):
+                return
+            left,top,w,h,_=v[3]
+            pt=W.POINT()
+            wd.u.GetCursorPos(c.byref(pt))
+            if not (left<=pt.x<left+w and top<=pt.y<top+h):
+                wd.u.SetCursorPos(int(left+w*0.5),int(top+h*0.5))
+        except Exception:
+            pass
+
+    def note_latency(self,dt):
+        # Windows side processing time of one pipe batch, for the feel work.
+        self.lat_sum+=dt
+        self.lat_n+=1
+        if dt>self.lat_max:
+            self.lat_max=dt
+        now=time.monotonic()
+        if now-self.lat_log_at>5.0:
+            self.lat_log_at=now
+            if self.lat_n:
+                self.log_note(f"latency avg={self.lat_sum/self.lat_n*1000:.2f}ms "
+                              f"max={self.lat_max*1000:.2f}ms batches={self.lat_n}")
+            self.lat_sum=0.0
+            self.lat_max=0.0
+            self.lat_n=0
 
     def log_note(self,msg):
         try:
@@ -833,69 +929,97 @@ class Bridge:
             u.keybd_event(0x11,0,2,0)
         self.log_note(f"zoom steps={steps} tablet=({tx},{ty})")
 
+    def pointer(self,parts,state):
+        # Handle one pointer line ("1 x y" move, "0 x y" release).
+        down,x,y=map(int,parts)
+        last=state["last"]
+        layout=state["layout"]
+        try:
+            if not down:
+                if last is not None:self.release(last,layout)
+                state["last"]=None
+                state["armed"]=True
+                state["layout"]=None
+                if not self.cancel.is_set() and self.forward_touch and self.status!="触控暂不可用 · 松开重触":
+                    self.status="已开启 · 单指触控"
+                return
+            if not state["armed"]:return
+            lay=self.vdd_layout()
+            v,rot=lay
+            if not v[3] or v[2]&4:raise RuntimeError("副屏不可用")
+            if last is not None and layout is not None and layout!=lay:raise RuntimeError("方向已变")
+            state["layout"]=lay
+            x=max(0,min(1279,x))
+            y=max(0,min(799,y))
+            pos=point(v[3],rot,x,y)
+            if pos!=last:
+                inject(pos,0x10006 if last is None else 0x20006,v)
+                state["last"]=pos
+            self.status="已开启 · 单指触控"
+        except (ValueError,RuntimeError,OSError) as exc:
+            self.log_error(exc)
+            self.release(state["last"],state["layout"])
+            state["last"]=None
+            state["armed"]=False
+            state["layout"]=None
+            self.invalidate_layout()
+            self.status="触控暂不可用 · 松开重触"
+
+    def invalidate_layout(self):
+        self.layout=None
+        self.layout_at=0.0
+
     def session(self):
         proc=None
-        last=None
-        layout=None
-        armed=False
-        layout_at=0.0
+        state={"last":None,"armed":False,"layout":None}
+        buf=""
+        pending=None
         try:
             proc=sp.Popen(SSH,stdout=sp.PIPE,stderr=sp.DEVNULL,creationflags=sp.CREATE_NO_WINDOW)
+            fd=proc.stdout.fileno()
             while not self.cancel.is_set():
                 if not c.windll.kernel32.PeekNamedPipe(
-                    c.c_void_p(msvcrt.get_osfhandle(proc.stdout.fileno())),
+                    c.c_void_p(msvcrt.get_osfhandle(fd)),
                     None,0,None,c.byref(available:=W.DWORD()),None):
                     raise RuntimeError("连接中断")
                 if not available.value:
                     if proc.poll() is not None:raise RuntimeError("连接中断")
-                    self.cancel.wait(.002)
+                    self.cancel.wait(.001)
                     continue
-                line=proc.stdout.readline()
-                if not line:raise RuntimeError("连接中断")
-                if self.cancel.is_set():break
-                parts=line.decode("utf-8","replace").split()
-                if not parts:continue
-                if parts[0] in ("G","T","C"):
-                    self.handle_ctrl(parts)
-                    continue
-                if len(parts)!=3:continue
-                if not self.forward_touch:continue
-                down,x,y=map(int,parts)
-                try:
-                    if not down:
-                        if last is not None:self.release(last,layout)
-                        last=None
-                        armed=True
-                        layout=None
-                        if not self.cancel.is_set() and self.forward_touch and self.status!="触控暂不可用 · 松开重触":
-                            self.status="已开启 · 单指触控"
+                # Read everything that is already buffered in one go; the
+                # pointer moves of a batch are coalesced so only the newest
+                # position reaches SendInput.
+                chunk=os.read(fd,available.value)
+                if not chunk:raise RuntimeError("连接中断")
+                buf+=chunk.decode("utf-8","replace")
+                rows=buf.split("\n")
+                buf=rows.pop()
+                started=time.monotonic()
+                for row in rows:
+                    if self.cancel.is_set():break
+                    parts=row.split()
+                    if not parts:continue
+                    if parts[0] in ("G","T","C","E"):
+                        if pending is not None:
+                            self.pointer(("1",str(pending[0]),str(pending[1])),state)
+                            pending=None
+                        self.handle_ctrl(parts)
                         continue
-                    if not armed:continue
-                    now=time.monotonic()
-                    if layout is None or now-layout_at>0.25:
-                        v=wd.vdd_screen()
-                        if not v[3] or v[2]&4:raise RuntimeError("副屏不可用")
-                        rot=wd.orientation(v[0])
-                        if last is not None and layout is not None and layout!=(v,rot):raise RuntimeError("方向已变")
-                        layout=(v,rot)
-                        layout_at=now
-                    v,rot=layout
-                    x=max(0,min(1279,x))
-                    y=max(0,min(799,y))
-                    pos=point(v[3],rot,x,y)
-                    if pos!=last:
-                        inject(pos,0x10006 if last is None else 0x20006,v)
-                        last=pos
-                    self.status="已开启 · 单指触控"
-                except (ValueError,RuntimeError,OSError) as exc:
-                    self.log_error(exc)
-                    self.release(last,layout)
-                    last=None
-                    armed=False
-                    layout=None
-                    self.status="触控暂不可用 · 松开重触"
+                    if len(parts)!=3:continue
+                    if not self.forward_touch:continue
+                    if parts[0]=="1":
+                        pending=(int(parts[1]),int(parts[2]))
+                        continue
+                    if pending is not None:
+                        self.pointer(("1",str(pending[0]),str(pending[1])),state)
+                        pending=None
+                    self.pointer(parts,state)
+                if pending is not None:
+                    self.pointer(("1",str(pending[0]),str(pending[1])),state)
+                    pending=None
+                self.note_latency(time.monotonic()-started)
         finally:
-            self.release(last,layout)
+            self.release(state["last"],state["layout"])
             if proc and proc.poll() is None:
                 proc.terminate()
                 try:proc.wait(1)

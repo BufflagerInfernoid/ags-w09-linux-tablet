@@ -1,7 +1,7 @@
 
 # 荣耀畅玩平板2 (AGS-W09) → Nura Linux 便携副屏
 
-**2026-12-28 更新**　[部署与使用](v2/README.md) · [实测记录与待验收项](docs/交接-20261228.md) · **最新交接（2026-12-31，含全屏鼠标与已完成修复）**：[`docs/交接-20261231.md`](docs/交接-20261231.md)
+**2026-12-28 更新**　[部署与使用](v2/README.md) · [实测记录与待验收项](docs/交接-20261228.md) · **最新交接（2026-12-31 r3，含延迟优化与真机测试结论）**：[`docs/交接-20261231-r3.md`](docs/交接-20261231-r3.md) · **回退版 r2 真机测试记录**：[`docs/测试记录-20261231-回退版r2.md`](docs/测试记录-20261231-回退版r2.md) · 上一版：[`docs/交接-20261231.md`](docs/交接-20261231.md)
 
 现在可在平板控制中心打开全屏电脑监看，或按需连接 USB 副屏。Windows 采集停滞时会尝试切换到 Windows Graphics Capture。以下原有阶段记录保留作对照。
 
@@ -121,6 +121,8 @@ Windows
 | [docs/touch-cyttsp5-stability.md](docs/touch-cyttsp5-stability.md) | cyttsp5 冷启动触控修复：现象、补丁、initramfs 替换、watchdog 与验证边界 |
 | [touch/](touch/) | 可复现补丁、修补后的 cyttsp5 模块、备用 initramfs 与 watchdog 脚本 |
 | [docs/optimization-roadmap.md](docs/optimization-roadmap.md) | 尚未实施的体验优化路线图：7 项需求、统一控制层、性能、电池取证、额外想法与验收门槛 |
+| [docs/交接-20261231-r3.md](docs/交接-20261231-r3.md) | 最新交接：第三轮延迟优化改动归属、真机测试结论、下一轮待办与部署回滚方法 |
+| [docs/测试记录-20261231-回退版r2.md](docs/测试记录-20261231-回退版r2.md) | 回退版 r2 真机逐项测试结果、缺陷清单（根因判定）与新需求 |
 
 v1 部分主要是文字档案；v2 目录新增了可部署的源码与模板。原厂分区备份、rootfs 镜像、VDD 安装包、旧 Android APK 等仍在开发机上，**没有上传到这里**。
 
