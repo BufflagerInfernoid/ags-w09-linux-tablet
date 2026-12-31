@@ -23,6 +23,8 @@ HTTP = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
 def api(path, method="GET", timeout=6):
+    if not path.startswith("/"):
+        path = "/" + path
     data = b"" if method == "POST" else None
     req = urllib.request.Request(AGENT_URL + path, data=data, method=method)
     with HTTP.open(req, timeout=timeout) as r:
@@ -155,7 +157,7 @@ def run_gui():
     def toggle_edge():
         on = edge.get() and ui["state"] == "running"
         try:
-            api("edge-mode/" + ("on" if on else "off"), "POST")
+            api("/edge-mode/" + ("on" if on else "off"), "POST")
         except Exception as e:
             touch_status.configure(text="设置失败：" + str(e)[:30])
 
