@@ -1,0 +1,12 @@
+{
+  "right_step": 20,
+  "tap_slop": 12,
+  "tap_seconds": 0.55,
+  "pinch_start": 0.105,
+  "pinch_step": 0.065,
+  "left_distance": 60,
+  "top_step": 18,
+  "glow_ms": 12,
+  "right_upper": "pageup",
+  "right_lower": "pagedown"
+}

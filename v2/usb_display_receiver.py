@@ -158,6 +158,17 @@ def stop_view(view):
             view.wait()
 
 
+def restore_panels():
+    try:
+        (RUNTIME.parent/"ags-edge-mode").write_text("0")
+        hidden=RUNTIME.parent/"ags-edge-hidden"
+        if hidden.exists():
+            for wid in hidden.read_text().split():
+                if wid.isdecimal():
+                    subprocess.run(["xdotool","windowmap",wid],env=ENV,timeout=1,check=False)
+            hidden.write_text("")
+    except Exception:log.exception("local panel recovery")
+
 def pump(conn, view):
     """Forward socket -> view stdin with idle detection and prompt stop."""
     fd = view.stdin.fileno()
@@ -165,6 +176,7 @@ def pump(conn, view):
     heartbeat=time.monotonic()
     started = time.monotonic()
     last = started
+    prev=None
     got_data = False
     total = 0
     while not STOP:
@@ -179,7 +191,12 @@ def pump(conn, view):
             if len(msg)==4:
                 heartbeat=now
                 inp,shown,skip,elapsed=map(int,msg)
-                write_state("streaming","副屏显示中",frames=shown,skipped=skip,packets=inp,
+                fps=mbps=0.
+                if prev and elapsed>prev[0]:
+                    fps=round(1000*(shown-prev[1])/(elapsed-prev[0]),1)
+                    mbps=round(.008*(total-prev[2])/(elapsed-prev[0]),2)
+                prev=(elapsed,shown,total)
+                write_state("streaming","副屏显示中",frames=shown,skipped=skip,packets=inp,fps=fps,mbps=mbps,
                             elapsed=elapsed,bytes=total,pid=view.pid)
         if VIEW.name=="view_sync" and now-heartbeat>4 and got_data:
             log.warning("no swap heartbeat; restarting viewer")
@@ -279,6 +296,7 @@ def handle_connection(conn, peer, srv):
     finally:
         if view is not None:
             stop_view(view)
+        restore_panels()
         restore_compositor()
         try:
             conn.close()
@@ -295,6 +313,7 @@ def main():
     signal.signal(signal.SIGTERM, on_signal)
     signal.signal(signal.SIGINT, on_signal)
     cleanup_orphan_compositor()
+    restore_panels()
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     srv.bind(("0.0.0.0", PORT))

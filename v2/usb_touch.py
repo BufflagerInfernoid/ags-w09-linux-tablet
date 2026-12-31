@@ -1,5 +1,6 @@
 """Session-only, single-contact Windows touch + edge gestures for the MTT display."""
-import base64
+import base64,json,zlib
+from ags_text import focused
 import ctypes as c
 from ctypes import wintypes as W
 import pathlib
@@ -8,8 +9,13 @@ import threading
 import msvcrt
 import os
 import time
-import urllib.request
 import win32_display as wd
+
+HERE=pathlib.Path(__file__).resolve().parent
+CFG=json.loads((HERE/'gesture_config.json').read_text(encoding='utf-8-sig'))
+for k,lo,hi in [('right_step',5,100),('top_step',5,100),('pinch_start',.04,.5),('pinch_step',.02,.4),('left_distance',30,200),('glow_ms',5,80),('tap_slop',4,30),('tap_seconds',.1,1.2)]:
+    if not lo<=CFG[k]<=hi:raise ValueError(k)
+if {CFG['right_upper'],CFG['right_lower']}!={'pageup','pagedown'}:raise ValueError('right tap mapping')
 
 # Raw XI2 events still reach the root selection under fullscreen SDL view_sync;
 # non-raw Motion/Button events are swallowed by view_sync. From XI2.h:
@@ -115,11 +121,13 @@ def touch_calibration():
 
 CAL = touch_calibration()
 DBG = pathlib.Path("/home/user/venus60/logs/touch-source.log")
+DEBUG_TOUCH=pathlib.Path("/run/user/10000/usb-display/debug-touch").is_file()
 DBG_HANDLE = None
 DBG_LINES = 0
 
 
 def dbg_line(msg):
+    if not globals().get("DEBUG_TOUCH",False):return
     # Keep the log file open: reopening it for every touch update cost a few
     # syscalls per event and showed up as input lag.
     global DBG_HANDLE, DBG_LINES
@@ -267,8 +275,12 @@ def to_pc(x, y):
             int(max(0, min(799, round((y - IY0) * 800 / (IY1 - IY0))))))
 
 
+def edge_enabled():
+    try:return EDGE_FLAG.read_text().strip()=="1" and time.time()-EDGE_FLAG.stat().st_mtime<7
+    except OSError:return False
+
 def edge_active():
-    if not EDGE_FLAG.exists():
+    if not edge_enabled():
         return False
     try:
         if FLAG.read_text().strip() == "1":
@@ -278,21 +290,23 @@ def edge_active():
     return not LOCAL_FLAG.exists()
 
 
-def set_edge_active(strip, x=0, y=0):
-    # A1: view_fast.c draws a local glow under the finger inside the strip.
-    try:
-        EDGE_ACTIVE.write_text(f"{strip} {int(x)} {int(y)}")
-    except OSError:
-        pass
-
+import socket
+glow=socket.socket(socket.AF_UNIX,socket.SOCK_DGRAM)
+glow.setblocking(False)
+keys=socket.socket(socket.AF_UNIX,socket.SOCK_DGRAM)
+keys.setblocking(False)
+keys.bind("\0ags-entry-"+str(os.getuid()))
+import base64
+def typing():
+    try:return FLAG.read_text().strip()=="2"
+    except OSError:return False
+def set_edge_active(strip,x=0,y=0):
+    if not globals().get("glow"):return
+    try:glow.sendto(f"{strip} {int(x)} {int(y)}".encode(),"\0ags-glow-10000")
+    except OSError:pass
 
 def clear_edge_active():
-    try:
-        if EDGE_ACTIVE.exists():
-            EDGE_ACTIVE.unlink()
-    except OSError:
-        pass
-
+    set_edge_active("-")
 
 def multi_points():
     ids = [i for i in touches if i in tpos]
@@ -339,17 +353,15 @@ def update_multi(now):
     dcy = cent[1] - multi["c0"][1]
     d0 = multi["d0"]
     ratio = (dist / d0) if d0 > 20 else 1.0
-    if multi["fired"] is None and abs(ratio - 1.0) > 0.18:
+    if multi["fired"] is None and abs(ratio - 1.0) > CFG["pinch_start"]:
         # B6: pinch -> zoom (the virtual desktop swipe was dropped).
         multi["fired"] = "zoom"
     if multi["fired"] == "zoom":
         # B6: pinch -> ctrl + wheel.
-        dr = ratio - multi["last_r"]
-        if abs(dr) >= 0.05:
-            multi["last_r"] = ratio
-            steps = int(dr * 10)
-            if steps:
-                ctrl(f"C zoom {steps} {int(cent[0])} {int(cent[1])}")
+        steps=zoom_steps(ratio,multi["last_r"],CFG)
+        if steps:
+            multi["last_r"]+=steps*CFG["pinch_step"]
+            ctrl(f"C zoom {steps} {int(cent[0])} {int(cent[1])}")
     dbg_line(f"multi ids={sorted(ids)} c=({cent[0]:.0f},{cent[1]:.0f}) "
              f"d={dist:.1f} r={ratio:.2f} fired={multi['fired']}")
 
@@ -409,19 +421,21 @@ def move_stroke(x, y, now):
     md = max(abs(x - gest["sx"]), abs(y - gest["sy"]))
     if md > gest["maxd"]:
         gest["maxd"] = md
-    if now - gest["gat"] >= .04:
+    if now - gest["gat"] >= CFG["glow_ms"]/1000:
         gest["gat"] = now
         set_edge_active(st, x, y)
     if st == "left":
         if not gest["fired"]:
-            if gest["sy"] - y > 60:
+            if gest["sy"] - y > CFG["left_distance"]:
                 ctrl("G left up")
                 gest["fired"] = True
-            elif y - gest["sy"] > 60:
+            elif y - gest["sy"] > CFG["left_distance"]:
                 ctrl("G left down")
                 gest["fired"] = True
     else:
         gest["acc"] += dy if st == "right" else dx
+        if st == "right" and gest["maxd"] < CFG["tap_slop"]:
+            return
         # Wheel feel: no dead zone, flush every 12 ms or 8 px so the scroll
         # tracks the finger instead of lagging behind it.
         if now - gest["emit_t"] >= .012 or abs(gest["acc"]) >= 8:
@@ -445,14 +459,14 @@ def check_long_press(now):
 
 
 def end_stroke(x, y, now):
-    global gest, edge_stroke, top_tap_at, left_tap_at, last_edge_on, blocked
+    global gest, edge_stroke, top_tap_at, left_tap_at, last_edge_on, blocked, edge_grab
     if gest is not None:
         st = gest["strip"]
         moved = abs(x - gest["sx"]) + abs(y - gest["sy"])
         dur = now - gest["t"]
         dbg_line(f"end_stroke strip={st} moved={moved} dur={dur:.3f} "
                  f"dt_top={now-top_tap_at:.3f} dt_left={now-left_tap_at:.3f} xy={x},{y}")
-        if st == "top" and moved < 28 and dur < .6:
+        if st == "top" and not gest["fired"] and moved < 28 and dur < .6:
             if now - top_tap_at < .6:
                 tgt = EDGE_TARGET.read_text().strip() if EDGE_TARGET.exists() else "volume"
                 tgt = "video" if tgt == "volume" else "volume"
@@ -461,10 +475,9 @@ def end_stroke(x, y, now):
                 top_tap_at = 0.0
             else:
                 top_tap_at = now
-        elif st == "right" and gest["maxd"] < 12 and dur < 1.2:
-            # B4: tap on the right strip -> PageUp. The finger must have stayed
-            # within 12 px, otherwise it was a scroll.
-            ctrl("C pageup")
+        elif st == "right":
+            act=right_tap(gest["sy"],gest["maxd"],dur,CFG)
+            if act:ctrl("C "+act)
         gest = None
         edge_stroke = True
         clear_edge_active()
@@ -510,13 +523,33 @@ while True:
         if not streaming():
             break
         alive = now + 1.0
-    edge_on = EDGE_FLAG.exists()
+        if edge_enabled():
+            try:os.utime(EDGE_FLAG,None)
+            except OSError:pass
+    edge_on = edge_enabled()
     if edge_on != last_edge_on:
         last_edge_on = edge_on
         tgt = EDGE_TARGET.read_text().strip() if EDGE_TARGET.exists() else "volume"
         ctrl("T " + (tgt if edge_on else "edge_off"))
         if not edge_on:
             clear_edge_active()
+    if select.select([0],[],[],0)[0]:
+        feedback=os.read(0,128)
+        if not feedback:break
+        try:glow.sendto(b"M"+feedback[-1:],b"\0ags-glow-10000")
+        except OSError:pass
+    if select.select([keys],[],[],0)[0]:
+        raw=keys.recv(1024)
+        if typing() and raw:print("K "+base64.b64encode(raw).decode(),flush=True)
+    if typing():
+        if touches or left_button:
+            touches.clear();tpos.clear();tstart.clear()
+            multi=gest=primary=None
+            blocked=edge_stroke=edge_grab=left_button=False
+            emit_pt((px,py),0,now)
+        while x.XPending(d):x.XNextEvent(d,evp)
+        select.select([fd,keys],[],[],.03)
+        continue
     check_long_press(now)
     if x.XPending(d) == 0:
         select.select([fd], [], [], .05)
@@ -606,10 +639,11 @@ while True:
 
 clear_edge_active()
 """
+PAYLOAD="CFG="+repr(CFG)+"\n"+(HERE/"gesture_rules.py").read_text(encoding="utf-8-sig")+"\n"+SOURCE
 from ags_ssh import ssh_base
 SSH=ssh_base()
 SSH[-1:-1]=["-o","ServerAliveInterval=2","-o","ServerAliveCountMax=2"]
-SSH.append("python3 -u -c \"import base64;exec(base64.b64decode('"+base64.b64encode(SOURCE.encode()).decode()+"'))\"")
+SSH.append("python3 -u -c \"import base64,zlib;exec(zlib.decompress(base64.b64decode('"+base64.b64encode(zlib.compress(PAYLOAD.encode())).decode()+"')))\"")
 
 # Tablet screen rect of the inner video area; mirrors the SOURCE constants and
 # view_fast.c glViewport(64,40,1152,720).
@@ -686,8 +720,35 @@ def send_input_ev(data,flags):
 
 def key_combo(*vks):
     u=wd.u
-    for vk in vks:u.keybd_event(vk,0,0,0)
-    for vk in reversed(vks):u.keybd_event(vk,0,2,0)
+    for vk in vks:u.keybd_event(vk,0,1 if vk in (33,34) else 0,0)
+    for vk in reversed(vks):u.keybd_event(vk,0,3 if vk in (33,34) else 2,0)
+
+def visible_windows():
+    rows=[]
+    @c.WINFUNCTYPE(W.BOOL,W.HWND,W.LPARAM)
+    def visit(hwnd,_):
+        u=wd.u
+        h=W.HWND(hwnd)
+        if not u.IsWindowVisible(h) or u.IsIconic(h):return True
+        rect=W.RECT()
+        if not u.GetWindowRect(h,c.byref(rect)) or rect.right-rect.left<100 or rect.bottom-rect.top<80:return True
+        cloaked=W.DWORD()
+        c.windll.dwmapi.DwmGetWindowAttribute(h,14,c.byref(cloaked),4)
+        if cloaked.value:return True
+        buf=c.create_unicode_buffer(256)
+        u.GetClassNameW(h,buf,256)
+        name=buf.value.lower()
+        u.GetWindowTextW(h,buf,256)
+        if "multitasking" in name or buf.value.lower() in ("task view","任务视图"):
+            rows.append("tasks")
+        elif name not in ("progman","workerw","shell_traywnd","shell_secondarytraywnd","windows.ui.core.corewindow","applicationmanager_immersiveshellwindow") and not u.GetWindowLongW(h,-20)&0x80:
+            rows.append("app")
+        return True
+    wd.u.EnumWindows(visit,0)
+    return rows
+
+def desktop_visible():
+    return not visible_windows()
 
 class Bridge:
     def __init__(self,forward_touch=False):
@@ -733,6 +794,7 @@ class Bridge:
             self.thread.join(.4)
 
     def release(self,last,layout):
+        if last is None:return
         try:
             if last is not None:
                 inject(last,0x40000,layout[0] if layout else None)
@@ -751,16 +813,15 @@ class Bridge:
         if parts[0]=="E":
             # A strip was pressed: get the pointer onto the secondary screen
             # before any scrolling starts.
+            if parts[1:2]==["right"]:self.right_acc=0
             self.ensure_cursor_in_vdd()
             return
         if parts[0]=="T":
             t=parts[1] if len(parts)>1 else ""
             if t=="edge_off":
-                try:
-                    req=urllib.request.Request("http://127.0.0.1:8000/edge-mode/off",data=b"",method="POST")
-                    urllib.request.urlopen(req,timeout=1.5).read()
-                except Exception:
-                    pass
+                # An acknowledgement, not a second blocking SSH command.
+                expired=getattr(self,"on_edge_lost",None)
+                if expired:expired(self)
                 self.status="已关闭 · 全屏鼠标"
             else:
                 self.edge_target=t
@@ -771,46 +832,40 @@ class Bridge:
         kind=parts[1]
         if kind=="left":
             if parts[2]=="up":
+                if desktop_visible():
+                    key_combo(0x5B,0x44)
+                    self.tv_state=0
+                    return
                 key_combo(0x5B,0x09)
                 self.tv_state=1
                 self.tv_at=time.monotonic()
             elif parts[2]=="down":
                 self.show_desktop()
-        elif kind in ("right","bottom"):
+        elif kind=="right":
+            self.right_acc+=float(parts[2])
+            steps=int(self.right_acc/CFG['right_step'])
+            self.right_acc-=steps*CFG['right_step']
+            if steps and self.right_window():
+                send_input_ev((-120*max(-5,min(5,steps)))&0xffffffff,0x0800)
+        elif kind=="bottom":
             now=time.monotonic()
             attr=kind+"_acc"
             if now-self.wheel_at>0.25:
                 setattr(self,attr,0)
             self.wheel_at=now
             delta=float(parts[2])
-            # Windows wheel goes to window under cursor: place cursor on VDD if
-            # it currently sits outside the secondary screen (e.g. main screen).
-            try:
-                v,rot=self.vdd_layout()
-                if v and v[3] and not (v[2]&4):
-                    left,top,w,h,_=v[3]
-                    pt=W.POINT()
-                    wd.u.GetCursorPos(c.byref(pt))
-                    if not (left<=pt.x<left+w and top<=pt.y<top+h):
-                        wd.u.SetCursorPos(int(left+w*0.5),int(top+h*0.5))
-            except Exception:
-                pass
             acc=getattr(self,attr)+delta
             notches=max(-4,min(4,int(acc/40)))
             setattr(self,attr,acc-notches*40)
             if not notches:return
-            if kind=="right":
-                data=(-120*notches)&0xFFFFFFFF;flags=0x0800
-            else:
-                data=(120*notches)&0xFFFFFFFF;flags=0x1000
-            send_input_ev(data,flags)
+            send_input_ev((120*notches)&0xFFFFFFFF,0x1000)
         elif kind=="top":
             now=time.monotonic()
             if now-self.top_at>0.3:self.top_acc=0
             self.top_at=now
             self.top_acc+=int(parts[2])
-            steps=max(-8,min(8,int(self.top_acc/18)))
-            self.top_acc-=steps*18
+            steps=max(-8,min(8,int(self.top_acc/CFG["top_step"])))
+            self.top_acc-=steps*CFG["top_step"]
             if not steps:return
             if self.edge_target=="volume":
                 vk=0xAF if steps>0 else 0xAE
@@ -873,14 +928,7 @@ class Bridge:
             pass
 
     def task_view_open(self):
-        cls,title=fg_window()
-        self.last_fg=(cls,title)
-        cl=cls.lower()
-        if "multitasking" in cl:
-            return True
-        if "任务视图" in title or "task view" in title.lower():
-            return True
-        return False
+        return "tasks" in visible_windows()
 
     def show_desktop(self):
         # Left strip swipe down: the first swipe closes Task View and returns to
@@ -897,11 +945,30 @@ class Bridge:
         key_combo(0x5B,0x44)
         self.tv_state=0
 
+    def right_window(self):
+        u=wd.u
+        v,_=self.vdd_layout()
+        if not v[3] or v[2]&4 or v[1]!='Virtual Display Driver':return None
+        x,y,w,h,_=v[3]
+        pt=W.POINT()
+        if not u.GetCursorPos(c.byref(pt)):return None
+        if not (x<=pt.x<x+w and y<=pt.y<y+h):return None
+        u.WindowFromPoint.restype=u.GetAncestor.restype=W.HWND
+        child=u.WindowFromPoint(pt)
+        return u.GetAncestor(W.HWND(child),2) if child else None
+
     def handle_cmd(self,parts):
         cmd=parts[1] if len(parts)>1 else ""
         try:
-            if cmd=="pageup":
-                key_combo(0x21)
+            if cmd in ("pageup","pagedown"):
+                target=focused() or self.right_window()
+                if not target:return
+                if wd.u.GetForegroundWindow()!=target:
+                    wd.u.SetForegroundWindow(W.HWND(target))
+                if focused()!=target or wd.u.GetForegroundWindow()!=target:
+                    self.log_note("page skipped: focus outside target")
+                    return
+                key_combo(0x21 if cmd=="pageup" else 0x22)
             elif cmd=="mute":
                 key_combo(0xAD)
             elif cmd=="zoom" and len(parts)>=5:
@@ -975,9 +1042,15 @@ class Bridge:
         buf=""
         pending=None
         try:
-            proc=sp.Popen(SSH,stdout=sp.PIPE,stderr=sp.DEVNULL,creationflags=sp.CREATE_NO_WINDOW)
+            proc=sp.Popen(SSH,stdin=sp.PIPE,stdout=sp.PIPE,stderr=sp.DEVNULL,creationflags=sp.CREATE_NO_WINDOW)
+            from ags_audio import muted
+            feedback_at=0
             fd=proc.stdout.fileno()
             while not self.cancel.is_set():
+                if time.monotonic()>=feedback_at:
+                    feedback_at=time.monotonic()+.75
+                    proc.stdin.write(b"1" if muted() else b"0")
+                    proc.stdin.flush()
                 if not c.windll.kernel32.PeekNamedPipe(
                     c.c_void_p(msvcrt.get_osfhandle(fd)),
                     None,0,None,c.byref(available:=W.DWORD()),None):
@@ -999,6 +1072,13 @@ class Bridge:
                     if self.cancel.is_set():break
                     parts=row.split()
                     if not parts:continue
+                    if parts[0]=="K":
+                        if self.forward_touch and len(parts)==2 and not self.cancel.is_set():
+                            try:
+                                from ags_text import deliver
+                                self.status="已发送到副屏" if deliver(base64.b64decode(parts[1],validate=True).decode()) else "请先聚焦副屏输入框"
+                            except Exception:self.status="输入未发送"
+                        continue
                     if parts[0] in ("G","T","C","E"):
                         if pending is not None:
                             self.pointer(("1",str(pending[0]),str(pending[1])),state)

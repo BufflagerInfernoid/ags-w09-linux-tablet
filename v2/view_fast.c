@@ -13,6 +13,17 @@
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <stddef.h>
+static int glow_socket(void){
+ int fd=socket(AF_UNIX,SOCK_DGRAM|SOCK_NONBLOCK|SOCK_CLOEXEC,0);
+ struct sockaddr_un a={.sun_family=AF_UNIX};
+ const char *name="ags-glow-10000";
+ memcpy(a.sun_path+1,name,strlen(name));
+ if(fd>=0 && bind(fd,(struct sockaddr*)&a,offsetof(struct sockaddr_un,sun_path)+1+strlen(name))<0){close(fd);return -1;}
+ return fd;
+}
 #define check(x) if(!(x)){fprintf(stderr,"FAIL line %d %s egl=%x gl=%x\n",__LINE__,SDL_GetError(),eglGetError(),glGetError());exit(2);}
 static enum AVPixelFormat fmt(AVCodecContext*c,const enum AVPixelFormat*f){return AV_PIX_FMT_DRM_PRIME;}
 static void read_state_file(const char*path,char*out,size_t n){
@@ -96,11 +107,12 @@ static const char*bs_f_glow=
  "if(u_g.z>0.0){float d=length(gl_FragCoord.xy-u_g.xy);v+=0.30*max(0.0,1.0-d/u_g.z);}\n"
  "if(u_icon>0.5&&gl_FragCoord.y>760.0){\n"
  "vec2 s=(gl_FragCoord.xy-vec2(640.0,780.0))/16.0;float m=0.0;\n"
- "if(u_icon<1.5){\n"
- "float body=step(abs(s.x+0.62),0.19)*step(abs(s.y),0.38);\n"
- "float cone=tri(s,vec2(-0.44,-0.5),vec2(-0.44,0.5),vec2(0.19,0.0));\n"
- "float wave=tri(s,vec2(0.19,-0.44),vec2(0.19,0.44),vec2(0.5,0.0));\n"
- "m=max(max(body,cone),wave);}\n"
+ "if(u_icon<1.5||u_icon>2.5){\n"
+ "float body=step(abs(s.x+0.63),0.19)*step(abs(s.y),0.24);\n"
+ "float cone=step(-0.48,s.x)*step(s.x,-0.08)*step(abs(s.y),0.24+(s.x+0.48)*0.95);\n"
+ "vec2 q=s-vec2(0.45,0.0);float crossmark=step(abs(abs(q.x)-abs(q.y)),0.085)*step(max(abs(q.x),abs(q.y)),0.26);\n"
+ "float d=length(s+vec2(0.16,0.0));float waves=step(abs(s.y),s.x+0.03)*step(min(abs(d-0.49),abs(d-0.83)),0.064);\n"
+ "m=max(max(body,cone),u_icon>2.5?crossmark:waves);}\n"
  "else{m=tri(s,vec2(-0.5,-0.62),vec2(0.56,0.0),vec2(-0.5,0.62));}\n"
  "v=mix(v,0.93,m);}\n"
  "gl_FragColor=vec4(v,v,v,1.0);}";
@@ -116,7 +128,8 @@ GLuint tex;glGenTextures(1,&tex);glBindTexture(GL_TEXTURE_EXTERNAL_OES,tex);
 glTexParameteri(GL_TEXTURE_EXTERNAL_OES,GL_TEXTURE_MIN_FILTER,GL_LINEAR);
 #define IN_CHUNK 16384
 uint8_t buf[IN_CHUNK+AV_INPUT_BUFFER_PADDING_SIZE];int n,count=0,in=0;Uint64 start=0,last_hb=SDL_GetTicks64();
-char active_strip[32]={0},edge_target[16]={0};Uint64 state_at=0;
+char active_strip[32]={0},edge_target[16]={0};Uint64 state_at=0,glow_at=0;
+int glow_fd=glow_socket(),muted=0,edge=0;
 FILE *trace=getenv("AGS_TRACE")?fopen("/run/user/10000/usb-display/frames.txt","a"):NULL;
 int skip=0,decoded=0,ema_bytes=0;
 do{n=read(0,buf,IN_CHUNK);Uint64 rx=SDL_GetPerformanceCounter();check(n>=0) memset(buf+n,0,AV_INPUT_BUFFER_PADDING_SIZE);
@@ -144,22 +157,30 @@ check(l->nb_planes==2)
 #define PL(i) EGL_DMA_BUF_PLANE##i##_FD_EXT,a->objects[l->planes[i].object_index].fd,EGL_DMA_BUF_PLANE##i##_OFFSET_EXT,l->planes[i].offset,EGL_DMA_BUF_PLANE##i##_PITCH_EXT,l->planes[i].pitch
 EGLint attr[]={EGL_WIDTH,f->width,EGL_HEIGHT,f->height,EGL_LINUX_DRM_FOURCC_EXT,l->format,PL(0),PL(1),EGL_NONE};
 EGLImageKHR im=create(e,EGL_NO_CONTEXT,EGL_LINUX_DMA_BUF_EXT,NULL,attr);check(im)
-int edge=access("/run/user/10000/ags-edge-mode",F_OK)==0;
+edge=0;char lease[8]={0};
+read_state_file("/run/user/10000/ags-edge-mode",lease,sizeof lease);
+edge=lease[0]=='1';
 // A1/A2 state is polled at 5 Hz, never read per frame.
 Uint64 tick_now=SDL_GetTicks64();
-if(tick_now-state_at>200){
+if(tick_now-state_at>100){
  state_at=tick_now;
- read_state_file("/run/user/10000/ags-edge-active",active_strip,sizeof(active_strip));
  read_state_file("/run/user/10000/ags-edge-target",edge_target,sizeof(edge_target));
- struct stat ast;
- if(active_strip[0]&&stat("/run/user/10000/ags-edge-active",&ast)==0&&(Uint64)(time(0)-ast.st_mtime)>3)active_strip[0]=0;
 }
+if(glow_fd>=0){
+ char msg[32];ssize_t got;
+ for(int i=0;i<64&&(got=recv(glow_fd,msg,sizeof(msg)-1,0))>0;i++){
+  msg[got]=0;
+  if(msg[0]=='M'){muted=msg[1]=='1';continue;}
+  memcpy(active_strip,msg,got+1);glow_at=tick_now;
+ }
+}
+if(!edge||tick_now-glow_at>1500)active_strip[0]=0;
 if(edge){
  // Draw only the 4 border strips (~194k px instead of 1M full-screen shader).
  // Top/bottom 40px, left/right 64px -> inner 1152x720 keeps 16:10 aspect.
  char gs=0;float gx=0,gy=0;
  if(active_strip[0]){char s0[16]={0};float ax=0,ay=0;if(sscanf(active_strip,"%15s %f %f",s0,&ax,&ay)==3){gs=s0[0];gx=ax;gy=800.0f-ay;}}
- float icon=strcmp(edge_target,"video")==0?2.0f:1.0f;
+ float icon=strcmp(edge_target,"video")==0?2.0f:(muted?3.0f:1.0f);
  glViewport(0,0,1280,800);glUseProgram(bprog);glEnable(GL_SCISSOR_TEST);
  glUniform1f(u_bright,0.0f);
  draw_strip(u_glow,u_icon,icon,"top",gs,gx,gy,46.0f,0,760,1280,40);

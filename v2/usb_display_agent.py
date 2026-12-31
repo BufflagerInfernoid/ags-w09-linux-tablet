@@ -100,6 +100,10 @@ class Agent:
         self.stopping = False
         self.edge_mode = False
         self.touch_requested = False
+        self.want=False
+        self.cleanup=False
+        self.retry_at=0
+        self.edge_warning=""
         self.bridge = None
 
     def _set(self, state, message):
@@ -120,17 +124,27 @@ class Agent:
                 "since": self.since,
                 "engine_pid": self.proc.pid if self.proc is not None else None,
                 "edge_mode": self.edge_mode,
+                "resume_pending": self.want and self.proc is None,
                 "touch_mode": bool(self.touch_requested),
                 "touch_status": (self.bridge.status if self.bridge is not None else "已关闭"),
             }
+        if d['resume_pending'] and d['state'] in ('error','idle'):
+            d.update(state='reconnecting', message='等待平板重新连接，点击关闭可取消')
         es = read_engine_state()
-        if es and self.proc is not None and es.get("pid") == self.proc.pid:
+        if es and d["engine_pid"] and es.get("pid")==d["engine_pid"] and d["state"]!="stopping":
             d["engine_state"] = es
             if es.get("message"):
                 d["message"] = es["message"]
             if es.get("state") == "reconnecting":
                 d["state"] = "reconnecting"
+        if self.edge_warning:d['message']+=" · "+self.edge_warning
         return d
+
+    def edge_lost(self,bridge):
+        with self.lock:
+            if self.bridge is not bridge or not self.edge_mode:return
+            self.edge_mode=False
+        self.sync_bridge()
 
     def sync_bridge(self):
         # Bridge lives in the resident agent, not in the GUI window, so edge
@@ -145,6 +159,7 @@ class Agent:
                 try:
                     from usb_touch import Bridge
                     nb = Bridge(forward_touch=want_touch)
+                    nb.on_edge_lost=self.edge_lost
                     with self.lock:
                         if self.bridge is b:
                             self.bridge = nb
@@ -169,24 +184,53 @@ class Agent:
         return True, ("平板触控已开启" if on else "平板触控已关闭")
 
     def set_edge(self, on):
-        cmd = ("touch /run/user/10000/ags-edge-mode" if on else
-               "rm -f /run/user/10000/ags-edge-mode")
+        if not on:
+            self.edge_mode=False
+            self.sync_bridge()
+        cmd = "printf "+("1" if on else "0")+" > /run/user/10000/ags-edge-mode"
         try:
             ssh = ssh_base() + [cmd]
             cp = sp.run(ssh, stdout=sp.PIPE, stderr=sp.PIPE, timeout=8, creationflags=CREATE_NO_WINDOW)
             if cp.returncode != 0:
                 log.warning("edge-mode remote rc=%s err=%r", cp.returncode, cp.stderr[-200:])
-                return False, "设置全屏鼠标失败"
+                return False, ("设置全屏鼠标失败" if on else "平板面板需手动恢复，等待本地超时")
         except Exception as e:
             log.exception("edge-mode remote failed")
-            return False, f"设置全屏鼠标失败: {e}"
+            return False, (f"设置全屏鼠标失败: {e}" if on else "平板面板需手动恢复，等待本地超时")
+        self.edge_warning=""
         self.edge_mode = bool(on)
         log.info("edge-mode=%s", self.edge_mode)
         self.sync_bridge()
         return True, "全屏鼠标已开启" if on else "全屏鼠标已关闭"
 
-    def start(self):
+    def supervise(self):
+        while True:
+            time.sleep(2)
+            try:
+                with self.lock:
+                    if not self.want or self.stopping or self.cleanup:continue
+                    proc=self.proc
+                    if proc and proc.poll() is None:
+                        es=read_engine_state() or {}
+                        age=(time.monotonic()-es["heartbeat"] if es.get("pid")==proc.pid and "heartbeat" in es
+                             else time.time()-self.since)
+                        if age>16 and self.proc is proc:
+                            log.warning("heartbeat lost pid=%d",proc.pid)
+                            proc.terminate()
+                        continue
+                    if self.state not in ("idle","error") or time.monotonic()<self.retry_at:continue
+                import socket
+                with socket.create_connection(("172.16.42.1",22),timeout=.7):pass
+                self.start(retry=True)
+            except OSError:pass
+            except Exception:log.exception("supervisor")
+
+    def start(self,retry=False):
         with self.lock:
+            if retry and not self.want:return self.status()
+            if self.cleanup:
+                self.want=True
+                return self.status()
             if self.state in ("starting", "running", "stopping", "reconnecting"):
                 return self.status()
             if self.state == "error":
@@ -195,6 +239,7 @@ class Agent:
             self.message = "正在唤醒平板接收端…"
             self.since = time.time()
             self.stopping = False
+            self.retry_at=time.monotonic()+6
             self.touch_requested = False
             cancel = threading.Event()
             self.cancel = cancel
@@ -220,6 +265,7 @@ class Agent:
                     proc = sp.Popen([str(PYTHON), str(ENGINE)], cwd=str(ROOT), stdout=out, stderr=sp.STDOUT, creationflags=CREATE_NO_WINDOW, env=dict(os.environ, AGS_AGENT_PID=str(os.getpid())))
                 finally:
                     out.close()
+                self.want=True
                 self.proc = proc
                 self.state = "running"
                 self.message = "副屏正在连接…"
@@ -230,6 +276,7 @@ class Agent:
             log.info("engine pid=%s exited rc=%s", proc.pid, rc)
             es = read_engine_state() or {}
             with self.lock:
+                self.cleanup=True
                 self.proc = None
                 if self.stopping:
                     self.state = "idle"
@@ -247,15 +294,15 @@ class Agent:
             self.edge_mode = False
             self.sync_bridge()
             if had_edge:
-                self.set_edge(False)
+                ok,msg=self.set_edge(False)
+                if not ok:self.edge_warning=msg
             try:
                 import win32_display as wd
                 if wd.PENDING.exists():
                     import display_session
                     display_session.park()
                     log.warning("engine exited with pending display snapshot; restoring")
-                    if not wd.recover_pending() or wd.PENDING.exists():
-                        self._set("error", "显示布局恢复失败，请再次启动 USB 副屏重试")
+                    wd.recover_or_archive()
             except Exception:
                 log.exception("post-exit pending restore failed")
         except Exception as e:
@@ -266,8 +313,12 @@ class Agent:
                 self.message = f"启动失败: {e}"
                 self.since = time.time()
 
+        finally:
+            with self.lock:self.cleanup=False
+
     def stop(self):
         with self.lock:
+            self.want=False
             state = self.state
             if state in ("idle",):
                 return self.status()
@@ -282,7 +333,8 @@ class Agent:
             self.edge_mode = False
             self.sync_bridge()
             if had_edge:
-                self.set_edge(False)
+                ok,msg=self.set_edge(False)
+                if not ok:self.edge_warning=msg
             if self.cancel is not None:
                 self.cancel.set()
             if self.proc is not None:
@@ -430,8 +482,7 @@ def main():
         import win32_display as wd
         if wd.PENDING.exists():
             log.warning("pending display snapshot found on agent start; restoring")
-            if not wd.recover_pending() or wd.PENDING.exists():
-                log.error("pending display snapshot could not be restored")
+            wd.recover_or_archive()
     except Exception:
         log.exception("startup pending check failed")
     port = int(os.environ.get("USB_DISPLAY_AGENT_PORT", "8000"))
@@ -441,6 +492,7 @@ def main():
         log.exception("cannot bind agent port %s (is another agent running?)", port)
         return 1
     httpd.daemon_threads = True
+    threading.Thread(target=AGENT.supervise,daemon=True).start()
     threading.Thread(target=hotkey,daemon=True).start()
     try:
         import display_session

@@ -252,3 +252,13 @@ if __name__ == "__main__":
         print("recovered:", recover_pending())
     else:
         print("unknown command")
+
+def recover_or_archive():
+    """Archive only after confirming the virtual display can be safely parked."""
+    if not PENDING.exists() or recover_pending():return
+    import display_session,time
+    display_session.park()
+    if vdd_screen()[3] or not display_session.physical(screens()):
+        raise RuntimeError("无法确认物理屏布局，保留恢复记录")
+    if PENDING.exists():
+        PENDING.rename(RUNTIME / f"pending_restore.stale_{time.time_ns()}.json")

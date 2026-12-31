@@ -56,7 +56,7 @@ log = logging.getLogger("engine")
 
 
 def set_state(state, message="", **extra):
-    payload = {"pid": os.getpid(), "state": state, "message": message, "updated": time.time(), **extra}
+    payload = {"beat":time.monotonic_ns(),"heartbeat":time.monotonic(),"pid": os.getpid(), "state": state, "message": message, "updated": time.time(), **extra}
     tmp = RUNTIME / "engine_state.tmp"
     try:
         tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
@@ -272,9 +272,7 @@ def run(duration=0.0):
     # A snapshot left by an interrupted session must be restored first.
     if wd.PENDING.exists():
         log.warning("found pending display snapshot; restoring before starting")
-        if not wd.recover_pending() or wd.PENDING.exists():
-            set_state("error", "无法恢复上次中断的显示布局")
-            raise RuntimeError("could not recover previous display snapshot")
+        wd.recover_or_archive()
         time.sleep(0.5)
     session.park()
     snap = wd.snapshot()
@@ -338,6 +336,9 @@ def run(duration=0.0):
                 if now - box.get("_last", t0) > 5.0:
                     reason = "stall"
                     break
+                if now-last_state_write>2 and not saw_progress:
+                    last_state_write=now
+                    set_state("reconnecting","等待采集首帧…")
                 if now - last_state_write > 2.0 and saw_progress:
                     last_state_write = now
                     set_state("running", "副屏正在传输", fps=box.get("fps"), frame=box.get("frame"), target=list(info["target"]))

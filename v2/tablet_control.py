@@ -104,13 +104,13 @@ def network():
     return "Wi-Fi 已关闭" if on else "Wi-Fi 已开启"
 EDGE_FLAG=pathlib.Path("/run/user/10000/ags-edge-mode")
 EDGE_HIDDEN=pathlib.Path("/run/user/10000/ags-edge-hidden")
+def leased():
+    try:return EDGE_FLAG.read_text().strip()=="1" and -1<time.time()-EDGE_FLAG.stat().st_mtime<7
+    except OSError:return False
 def toggle_edge(force=None):
-    on = EDGE_FLAG.exists() if force is None else force
-    if on:EDGE_FLAG.touch()
-    else:EDGE_FLAG.unlink(missing_ok=True)
-    try:request("edge-mode/"+("on" if on else "off"),True)
-    except Exception:pass
-    return "全屏鼠标已开启" if on else "全屏鼠标已关闭"
+    on = not leased() if force is None else force
+    return request("edge-mode/"+("on" if on else "off"),True).get("message","已发送")
+
 def confirm(key):
     dialog=Gtk.MessageDialog(transient_for=panel,modal=True,buttons=Gtk.ButtonsType.OK_CANCEL,
         text="确认"+("重启" if key=="reboot" else "关机")+"平板？")
@@ -192,7 +192,7 @@ def keyboard_label():
     def receive_visible(proxy,result):
         try:visible=proxy.call_finish(result).unpack()[0]
         except GLib.Error:return
-        keyboard.set_label("收起键盘" if visible else "打开键盘")
+        keyboard.set_label("收起键盘" if visible else ("副屏输入" if streaming else "打开键盘"))
         if visible and not dismiss.get_visible():
             dismiss.move(18,482)
             dismiss.show_all()
@@ -204,7 +204,57 @@ def keyboard_label():
     return True
 GLib.timeout_add(900,keyboard_label)
 keyboard_label()
+def open_entry():
+    if not streaming:return
+    serial=animation
+    def ready(st):
+        if not streaming or serial!=animation:return
+        if isinstance(st,dict) and st.get("touch_mode"):
+            start_entry()
+        else:
+            note.set_text("请先在电脑端开启平板触控")
+            keyboard.set_label("需开启触控")
+    background(lambda:request("status"),ready)
+def start_entry():
+    panel.hide()
+    ball.hide()
+    flag.write_text("2")
+    entry_win.move(240,220)
+    entry_win.show_all()
+    entry_win.present()
+    entry.grab_focus()
+    spawn("busctl","--user","call",kb_name,kb_path,kb_iface,"Show")
+
+def send_entry():
+    if not streaming or not entry.get_text():return
+    try:
+        with socket.socket(socket.AF_UNIX,socket.SOCK_DGRAM) as pipe:
+            pipe.settimeout(.15)
+            pipe.sendto(entry.get_text().encode(),chr(0)+"ags-entry-10000")
+        entry.set_text("")
+        entry.set_placeholder_text("已提交，请查看副屏输入框")
+    except OSError:
+        entry.set_placeholder_text("请在电脑端开启触控")
+        send_button.set_label("需开触控")
+
+entry_win=surface("AGS Text")
+entry_win.set_type_hint(Gdk.WindowTypeHint.DIALOG)
+entry_row=Gtk.Box(spacing=10,margin=14)
+entry_win.add(entry_row)
+entry=Gtk.Entry()
+entry.set_width_chars(26)
+entry.set_max_length(200)
+entry.set_placeholder_text("先点副屏输入框，再输入文字")
+entry_row.pack_start(entry,True,True,0)
+send_button=btn("发送文字",send_entry)
+entry_row.pack_start(send_button,False,False,0)
+entry_row.pack_start(btn("关闭",lambda:hide()),False,False,0)
+entry_win.connect("delete-event",lambda *_:(hide(),True)[1])
 def toggle_keyboard(hide_only=False):
+    if entry_win.get_visible():hide();return
+    if streaming and not hide_only:
+        open_entry()
+        return
     keyboard.set_sensitive(False)
     def work():
         if hide_only:method="Hide"
@@ -370,6 +420,12 @@ def hide():
     global animation
     animation+=1
     if dashboard is not None:dashboard.hide()
+    if entry_win.get_visible():
+        entry.set_text("")
+        entry.set_placeholder_text("先点副屏输入框，再输入文字")
+        entry_win.hide()
+        send_button.set_label("发送文字")
+        spawn("busctl","--user","call",kb_name,kb_path,kb_iface,"Hide")
     flag.write_text("0")
     panel.hide()
     ball.show_all()
@@ -377,6 +433,7 @@ def hide():
     if streaming:GLib.timeout_add(180,restore_viewer,animation)
 def open_panel(name="控制中心"):
     global frost,animation
+    if entry_win.get_visible():hide()
     if dashboard is not None:dashboard.hide()
     if panel.get_visible() and name=="控制中心":
         hide()
@@ -446,10 +503,12 @@ def check_local_mode():
     elif vwid and "_NET_WM_STATE_FULLSCREEN" in command("xprop","-id",str(vwid),"_NET_WM_STATE"):
         command("xdotool","windowstate","--remove","FULLSCREEN",str(vwid))
 
-edge_shown=False
-def sync_edge_panels():
+edge_shown=EDGE_HIDDEN.exists() and bool(EDGE_HIDDEN.read_text().strip())
+def sync_edge_panels(live):
     global edge_shown
-    on=EDGE_FLAG.exists()
+    on=live and leased()
+    if not on and EDGE_FLAG.exists() and EDGE_FLAG.read_text().strip()=="1" and not leased():
+        EDGE_FLAG.write_text("0")
     if on==edge_shown:return
     edge_shown=on
     if on:
@@ -458,18 +517,31 @@ def sync_edge_panels():
             try:wins+=command("xdotool","search",*args).split()
             except Exception:pass
         EDGE_HIDDEN.write_text(" ".join(wins))
-        for w in wins:command("xdotool","windowunmap",w)
+        for w in wins:
+            try:command("xdotool","windowunmap",w)
+            except Exception:pass
         command("busctl","--user","call","org.onboard.Onboard","/org/onboard/Onboard/Keyboard",
                 "org.onboard.Onboard.Keyboard","Hide")
     else:
         for w in (EDGE_HIDDEN.read_text().split() if EDGE_HIDDEN.exists() else []):
-            command("xdotool","windowmap",w)
-        EDGE_HIDDEN.unlink(missing_ok=True)
+            try:command("xdotool","windowmap",w)
+            except Exception:pass
+        EDGE_HIDDEN.write_text("")
         if streaming:GLib.timeout_add(300,restore_viewer,animation)
 
+from collections import deque
+current_samples=deque(maxlen=15)
+def power_hint():
+    try:
+        ma=int((BAT/"current_now").read_text())//1000
+        level=(BAT/"capacity").read_text().strip()
+        current_samples.append(ma)
+        draining=len(current_samples)==15 and max(current_samples)<-30
+        return f"电量 {level}%   {ma:+} mA"+("  持续净放电" if draining else "")
+    except (ValueError,OSError):return "电池数据暂缺"
 def update():
+    power=power_hint()
     global streaming,last_viewer_pid,animation
-    sync_edge_panels()
     try:state=json.loads(pathlib.Path("/run/user/10000/usb-display/receiver.state").read_text())
     except Exception:state={}
     live=state.get("state") in ("streaming","holding")
@@ -486,6 +558,8 @@ def update():
         last_viewer_pid=pid
         animation+=1
         GLib.timeout_add(400,restore_viewer,animation)
+    try:sync_edge_panels(live and abs(time.time()-state.get("time",0))<9)
+    except Exception as exc:print("Panel restore:",exc,flush=True)
     if not live and local_flag.exists():
         try:local_flag.unlink()
         except OSError:pass
@@ -498,12 +572,13 @@ def update():
                 local_check_busy=False
             background(check_local_mode,local_done)
     if panel.get_visible():
-        if live and "frames" in state:
-            note.set_text(f"已显示 {state['frames']} 帧     跳过 {state.get('skipped',0)} 帧")
-        info.set_text(time.strftime("%H:%M")+f"    电量 {(BAT/'capacity').read_text().strip()}%    "+("USB 副屏" if streaming else "本机桌面"))
+        if live and "frames" in state and keyboard.get_label()!="需开启触控":
+            note.set_text(f"{state.get('fps',0):.1f} fps   ·   跳过 {state.get('skipped',0)} 帧   ·   {state.get('mbps',0):.1f} Mbps")
+        info.set_text(time.strftime("%H:%M")+"   "+power+"   "+("USB 副屏" if streaming else "本机桌面"))
     return True
 def dispatch(key):
-    if key=="hide":hide()
+    if key=="entry":open_entry()
+    elif key=="hide":hide()
     elif key=="usb":
         if not panel.get_visible():open_panel()
         invoke("stop" if streaming else "start")
