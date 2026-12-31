@@ -16,6 +16,8 @@
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <stddef.h>
+#include <pthread.h>
+#include <stdlib.h>
 static int glow_socket(void){
  int fd=socket(AF_UNIX,SOCK_DGRAM|SOCK_NONBLOCK|SOCK_CLOEXEC,0);
  struct sockaddr_un a={.sun_family=AF_UNIX};
@@ -64,12 +66,68 @@ static void draw_strip(GLint u_glow,GLint u_icon,float icon,const char*which,cha
  glDrawArrays(GL_TRIANGLE_STRIP,0,4);
 }
 
+
+// Decode on a dedicated thread into a 1-frame newest-wins slot so V4L2 dmabuf
+// releases and SwapWindow never stall bitstream intake into parser/V4L2 queues.
+static pthread_mutex_t mt_mtx=PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t mt_cond=PTHREAD_COND_INITIALIZER;
+static AVFrame *mt_slot=NULL;
+static int mt_full=0,mt_stop=0,mt_skip=0,mt_dec=0,mt_in=0;
+static AVCodecContext *mc=NULL;
+static AVCodecParserContext *mp=NULL;
+static AVPacket *mpkt=NULL;
+
+static void mt_collect(AVCodecContext *c,AVFrame **fp){
+ AVFrame *f=*fp;
+ while(avcodec_receive_frame(c,f)>=0){
+  __sync_fetch_and_add(&mt_dec,1);
+  pthread_mutex_lock(&mt_mtx);
+  AVFrame *sw=mt_slot;mt_slot=f;f=sw;*fp=sw;
+  if(mt_full)mt_skip++;
+  mt_full=1;pthread_cond_signal(&mt_cond);
+  pthread_mutex_unlock(&mt_mtx);
+  av_frame_unref(f);
+ }
+}
+
+static void *mt_decoder(void *unused){
+ (void)unused;
+ AVFrame *f=av_frame_alloc();
+ uint8_t *buf=malloc(16384+AV_INPUT_BUFFER_PADDING_SIZE);
+ if(!f||!buf)exit(2);
+ AVCodecContext *c=mc;AVCodecParserContext *p=mp;AVPacket *pkt=mpkt;
+ for(;;){
+  int n=(int)read(0,buf,16384);
+  if(n<=0)break;
+  memset(buf+n,0,AV_INPUT_BUFFER_PADDING_SIZE);
+  int left=n;
+  while(left){
+   int b=av_parser_parse2(p,c,&pkt->data,&pkt->size,buf+n-left,left,AV_NOPTS_VALUE,AV_NOPTS_VALUE,0);
+   if(b<0)exit(2);
+   left-=b;
+   if(!pkt->size)continue;
+   __sync_fetch_and_add(&mt_in,1);
+   int r=0;
+   for(;;){
+    r=avcodec_send_packet(c,pkt);
+    if(r==AVERROR(EAGAIN)){mt_collect(c,&f);continue;}
+    break;
+   }
+   if(r<0)exit(2);
+   mt_collect(c,&f);
+  }
+ }
+ free(buf);av_frame_unref(f);
+ pthread_mutex_lock(&mt_mtx);mt_stop=1;pthread_cond_signal(&mt_cond);pthread_mutex_unlock(&mt_mtx);
+ return NULL;
+}
+
 int main(int argc,char**argv){
 const AVCodec *d=avcodec_find_decoder_by_name("h264_v4l2m2m"); check(d)
 AVCodecContext*c=avcodec_alloc_context3(d);c->flags|=AV_CODEC_FLAG_LOW_DELAY;c->width=1280;c->height=800;c->get_format=fmt;
 av_opt_set_int(c->priv_data,"num_capture_buffers",32,0);check(!avcodec_open2(c,d,NULL))
 AVCodecParserContext*p=av_parser_init(AV_CODEC_ID_H264);check(p)
-AVPacket*pkt=av_packet_alloc(); AVFrame*f=av_frame_alloc(),*old=av_frame_alloc();
+AVPacket*pkt=av_packet_alloc(); AVFrame*f=av_frame_alloc(),*old=av_frame_alloc(),*old2=av_frame_alloc();
 SDL_SetHint(SDL_HINT_VIDEO_X11_FORCE_EGL,"1");check(!SDL_Init(SDL_INIT_VIDEO))
 SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK,SDL_GL_CONTEXT_PROFILE_ES);
 SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION,2);
@@ -84,13 +142,6 @@ PFNEGLCREATEIMAGEKHRPROC create=(void*)eglGetProcAddress("eglCreateImageKHR");
 PFNEGLDESTROYIMAGEKHRPROC destroy=(void*)eglGetProcAddress("eglDestroyImageKHR");
 PFNGLEGLIMAGETARGETTEXTURE2DOESPROC bind=(void*)eglGetProcAddress("glEGLImageTargetTexture2DOES");
 check(create&&destroy&&bind)
-PFNEGLCREATESYNCKHRPROC make_fence=(void*)eglGetProcAddress("eglCreateSyncKHR");
-PFNEGLCLIENTWAITSYNCKHRPROC wait_fence=(void*)eglGetProcAddress("eglClientWaitSyncKHR");
-PFNEGLDESTROYSYNCKHRPROC drop_fence=(void*)eglGetProcAddress("eglDestroySyncKHR");
-const char *extensions=eglQueryString(e,EGL_EXTENSIONS);
-int fences=extensions&&strstr(extensions,"EGL_KHR_fence_sync")&&make_fence&&wait_fence&&drop_fence;
-EGLSyncKHR previous=EGL_NO_SYNC_KHR;
-fprintf(stderr,"GPU fence available=%d\n",fences);
 GLuint prog=glCreateProgram();
 const char*s[]={"attribute vec2 a; varying vec2 uv;void main(){gl_Position=vec4(a,0.,1.);uv=a*vec2(.5,-.5)+.5;}","#extension GL_OES_EGL_image_external : require\nprecision mediump float;varying vec2 uv;uniform samplerExternalOES t;void main(){gl_FragColor=texture2D(t,uv);}"};
 for(int i=0;i<2;i++){GLuint sh=glCreateShader(i?GL_FRAGMENT_SHADER:GL_VERTEX_SHADER);glShaderSource(sh,1,s+i,NULL);glCompileShader(sh);glAttachShader(prog,sh);}
@@ -139,48 +190,32 @@ char active_strip[32]={0},edge_target[16]={0};Uint64 state_at=0,glow_at=0;
 int glow_fd=glow_socket(),muted=0,edge=0;
 FILE *trace=getenv("AGS_TRACE")?fopen("/run/user/10000/usb-display/frames.txt","a"):NULL;
 int skip=0,decoded=0,ema_bytes=0;
-Uint64 previous_decode=0;
-double debt_ms=0.0;
-do{n=read(0,buf,IN_CHUNK);Uint64 rx=SDL_GetPerformanceCounter();check(n>=0) memset(buf+n,0,AV_INPUT_BUFFER_PADDING_SIZE);
-int left=n;do{
-int b=av_parser_parse2(p,c,&pkt->data,&pkt->size,buf+n-left,left,AV_NOPTS_VALUE,AV_NOPTS_VALUE,0);check(b>=0)left-=b;
-if(!pkt->size && n)continue;
-again: if(pkt->size)in++;
-int r=avcodec_send_packet(c,pkt->size?pkt:NULL);check(r>=0)
-while((r=avcodec_receive_frame(c,f))>=0){
-Uint64 now=SDL_GetTicks64(),done=SDL_GetPerformanceCounter();
-decoded++;
-if(!start)start=now;
-int pipe_bytes=0;ioctl(0,FIONREAD,&pipe_bytes);
-ema_bytes=(ema_bytes*3+pipe_bytes)/4;
-// A large IDR can fill the pipe even when the renderer is on time.
- // Track drift against the fixed 60 Hz source, bounded across reconnects.
-if(previous_decode){
- double dt=1000.0*(done-previous_decode)/SDL_GetPerformanceFrequency();
- debt_ms=dt>250?0:debt_ms+dt-1000.0/60;
- if(debt_ms<0)debt_ms=0;
- if(debt_ms>100)debt_ms=100;
-}
-previous_decode=done;
-if(ema_bytes>45000 && debt_ms>25){
-    ++skip;av_frame_unref(f);
-    if(now-last_hb>=500){last_hb=now;printf("%d %d %d %lu\n",in,count,skip,(unsigned long)(now-start));fflush(stdout);}
-    continue;
-}
-check(f->format==AV_PIX_FMT_DRM_PRIME)
-AVDRMFrameDescriptor*a=(void*)f->data[0]; AVDRMLayerDescriptor*l=&a->layers[0];
-if(!count)fprintf(stderr,"PRIME %.4s %dx%d planes %d objects %d pitch %ld offset %ld\n",(char*)&l->format,f->width,f->height,l->nb_planes,a->nb_objects,l->planes[0].pitch,l->planes[1].offset);
+AVFrame *lf=av_frame_alloc();
+mc=c;mp=p;mpkt=pkt;mt_slot=av_frame_alloc();
+pthread_t th;
+check(pthread_create(&th,NULL,mt_decoder,NULL)==0)
+for(;;){
+ pthread_mutex_lock(&mt_mtx);
+ while(!mt_full && !mt_stop)pthread_cond_wait(&mt_cond,&mt_mtx);
+ if(!mt_full && mt_stop){pthread_mutex_unlock(&mt_mtx);break;}
+ AVFrame *sw=lf;lf=mt_slot;mt_slot=sw;mt_full=0;
+ pthread_mutex_unlock(&mt_mtx);
+ Uint64 rx=SDL_GetPerformanceCounter();
+ Uint64 done=rx,now=SDL_GetTicks64();
+check(lf->format==AV_PIX_FMT_DRM_PRIME)
+AVDRMFrameDescriptor*a=(void*)lf->data[0]; AVDRMLayerDescriptor*l=&a->layers[0];
+if(!count)fprintf(stderr,"PRIME %.4s %dx%d planes %d objects %d pitch %ld offset %ld\n",(char*)&l->format,lf->width,lf->height,l->nb_planes,a->nb_objects,l->planes[0].pitch,l->planes[1].offset);
 check(l->nb_planes==2)
 #define PL(i) EGL_DMA_BUF_PLANE##i##_FD_EXT,a->objects[l->planes[i].object_index].fd,EGL_DMA_BUF_PLANE##i##_OFFSET_EXT,l->planes[i].offset,EGL_DMA_BUF_PLANE##i##_PITCH_EXT,l->planes[i].pitch
-EGLint attr[]={EGL_WIDTH,f->width,EGL_HEIGHT,f->height,EGL_LINUX_DRM_FOURCC_EXT,l->format,PL(0),PL(1),EGL_NONE};
+EGLint attr[]={EGL_WIDTH,lf->width,EGL_HEIGHT,lf->height,EGL_LINUX_DRM_FOURCC_EXT,l->format,PL(0),PL(1),EGL_NONE};
 EGLImageKHR im=create(e,EGL_NO_CONTEXT,EGL_LINUX_DMA_BUF_EXT,NULL,attr);check(im)
-// Mode transitions tolerate one short poll interval. No per-frame file reads.
+edge=0;char lease[8]={0};
+read_state_file("/run/user/10000/ags-edge-mode",lease,sizeof lease);
+edge=lease[0]=='1';
+// A1/A2 state is polled at 5 Hz, never read per frame.
 Uint64 tick_now=SDL_GetTicks64();
-if(!state_at||tick_now-state_at>=80){
+if(tick_now-state_at>100){
  state_at=tick_now;
- char lease[8]={0};
- read_state_file("/run/user/10000/ags-edge-mode",lease,sizeof lease);
- edge=lease[0]=='1';
  read_state_file("/run/user/10000/ags-edge-target",edge_target,sizeof(edge_target));
 }
 if(glow_fd>=0){
@@ -208,27 +243,17 @@ if(edge){
  glViewport(64,40,1152,720);glUseProgram(prog);
 }else{glViewport(0,0,1280,800);glUseProgram(prog);}
 bind(GL_TEXTURE_EXTERNAL_OES,im);glDrawArrays(GL_TRIANGLE_STRIP,0,4);check(!glGetError())
-// Hold the previous DMA frame until its own draw is complete. Bound in-flight
-// work to two frames, falling back to the synchronous path on any EGL failure.
-EGLSyncKHR current=fences?make_fence(e,EGL_SYNC_FENCE_KHR,NULL):EGL_NO_SYNC_KHR;
-if(current==EGL_NO_SYNC_KHR){fences=0;glFinish();}
+// Release previous dmabufs after two swaps so V4L2 can reuse them safely without blocking render.
 SDL_GL_SwapWindow(w);
-if(previous!=EGL_NO_SYNC_KHR){
- if(wait_fence(e,previous,EGL_SYNC_FLUSH_COMMANDS_BIT_KHR,18000000)!=EGL_CONDITION_SATISFIED_KHR)
-    glFinish();
- drop_fence(e,previous);
-}
-previous=current;
 if(trace)fprintf(trace,"%d %d %llu %llu %llu %llu\n",decoded,skip,
  (unsigned long long)rx,(unsigned long long)done,(unsigned long long)SDL_GetPerformanceCounter(),
  (unsigned long long)SDL_GetPerformanceFrequency());
-destroy(e,im);av_frame_unref(old);av_frame_move_ref(old,f);SDL_PumpEvents();
-if(!start)start=now;count++;if(now-last_hb>=500){
+// Keep two rendered frames referenced so V4L2 only reuses dmabufs after two swaps (no per-frame glFinish).
+destroy(e,im);av_frame_unref(old2);av_frame_move_ref(old2,old);av_frame_move_ref(old,lf);SDL_PumpEvents();
+if(!start)start=now;count++;in=mt_in;skip=mt_skip;decoded=mt_dec;if(now-last_hb>=500){
     last_hb=now;
     printf("%d %d %d %lu\n",in,count,skip,(unsigned long)(now-start)); fflush(stdout);
     if(trace)fflush(trace);
 }
 }
-if(!n && pkt->size){pkt->size=0;goto again;}
-}while(left);}while(n);
-glFinish();if(previous!=EGL_NO_SYNC_KHR)drop_fence(e,previous);fprintf(stderr,"input %d swaps %d ms %lu\n",in,count,SDL_GetTicks64()-start);SDL_Quit();}
+glFinish();fprintf(stderr,"input %d swaps %d ms %lu\n",in,count,SDL_GetTicks64()-start);SDL_Quit();}
