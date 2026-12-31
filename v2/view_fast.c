@@ -84,6 +84,13 @@ PFNEGLCREATEIMAGEKHRPROC create=(void*)eglGetProcAddress("eglCreateImageKHR");
 PFNEGLDESTROYIMAGEKHRPROC destroy=(void*)eglGetProcAddress("eglDestroyImageKHR");
 PFNGLEGLIMAGETARGETTEXTURE2DOESPROC bind=(void*)eglGetProcAddress("glEGLImageTargetTexture2DOES");
 check(create&&destroy&&bind)
+PFNEGLCREATESYNCKHRPROC make_fence=(void*)eglGetProcAddress("eglCreateSyncKHR");
+PFNEGLCLIENTWAITSYNCKHRPROC wait_fence=(void*)eglGetProcAddress("eglClientWaitSyncKHR");
+PFNEGLDESTROYSYNCKHRPROC drop_fence=(void*)eglGetProcAddress("eglDestroySyncKHR");
+const char *extensions=eglQueryString(e,EGL_EXTENSIONS);
+int fences=extensions&&strstr(extensions,"EGL_KHR_fence_sync")&&make_fence&&wait_fence&&drop_fence;
+EGLSyncKHR previous=EGL_NO_SYNC_KHR;
+fprintf(stderr,"GPU fence available=%d\n",fences);
 GLuint prog=glCreateProgram();
 const char*s[]={"attribute vec2 a; varying vec2 uv;void main(){gl_Position=vec4(a,0.,1.);uv=a*vec2(.5,-.5)+.5;}","#extension GL_OES_EGL_image_external : require\nprecision mediump float;varying vec2 uv;uniform samplerExternalOES t;void main(){gl_FragColor=texture2D(t,uv);}"};
 for(int i=0;i<2;i++){GLuint sh=glCreateShader(i?GL_FRAGMENT_SHADER:GL_VERTEX_SHADER);glShaderSource(sh,1,s+i,NULL);glCompileShader(sh);glAttachShader(prog,sh);}
@@ -132,6 +139,8 @@ char active_strip[32]={0},edge_target[16]={0};Uint64 state_at=0,glow_at=0;
 int glow_fd=glow_socket(),muted=0,edge=0;
 FILE *trace=getenv("AGS_TRACE")?fopen("/run/user/10000/usb-display/frames.txt","a"):NULL;
 int skip=0,decoded=0,ema_bytes=0;
+Uint64 previous_decode=0;
+double debt_ms=0.0;
 do{n=read(0,buf,IN_CHUNK);Uint64 rx=SDL_GetPerformanceCounter();check(n>=0) memset(buf+n,0,AV_INPUT_BUFFER_PADDING_SIZE);
 int left=n;do{
 int b=av_parser_parse2(p,c,&pkt->data,&pkt->size,buf+n-left,left,AV_NOPTS_VALUE,AV_NOPTS_VALUE,0);check(b>=0)left-=b;
@@ -144,8 +153,16 @@ decoded++;
 if(!start)start=now;
 int pipe_bytes=0;ioctl(0,FIONREAD,&pipe_bytes);
 ema_bytes=(ema_bytes*3+pipe_bytes)/4;
-// Skip display only on sustained backlog (EMA), ignoring transient TCP chunk bursts.
-if(ema_bytes>45000){
+// A large IDR can fill the pipe even when the renderer is on time.
+ // Track drift against the fixed 60 Hz source, bounded across reconnects.
+if(previous_decode){
+ double dt=1000.0*(done-previous_decode)/SDL_GetPerformanceFrequency();
+ debt_ms=dt>250?0:debt_ms+dt-1000.0/60;
+ if(debt_ms<0)debt_ms=0;
+ if(debt_ms>100)debt_ms=100;
+}
+previous_decode=done;
+if(ema_bytes>45000 && debt_ms>25){
     ++skip;av_frame_unref(f);
     if(now-last_hb>=500){last_hb=now;printf("%d %d %d %lu\n",in,count,skip,(unsigned long)(now-start));fflush(stdout);}
     continue;
@@ -157,13 +174,13 @@ check(l->nb_planes==2)
 #define PL(i) EGL_DMA_BUF_PLANE##i##_FD_EXT,a->objects[l->planes[i].object_index].fd,EGL_DMA_BUF_PLANE##i##_OFFSET_EXT,l->planes[i].offset,EGL_DMA_BUF_PLANE##i##_PITCH_EXT,l->planes[i].pitch
 EGLint attr[]={EGL_WIDTH,f->width,EGL_HEIGHT,f->height,EGL_LINUX_DRM_FOURCC_EXT,l->format,PL(0),PL(1),EGL_NONE};
 EGLImageKHR im=create(e,EGL_NO_CONTEXT,EGL_LINUX_DMA_BUF_EXT,NULL,attr);check(im)
-edge=0;char lease[8]={0};
-read_state_file("/run/user/10000/ags-edge-mode",lease,sizeof lease);
-edge=lease[0]=='1';
-// A1/A2 state is polled at 5 Hz, never read per frame.
+// Mode transitions tolerate one short poll interval. No per-frame file reads.
 Uint64 tick_now=SDL_GetTicks64();
-if(tick_now-state_at>100){
+if(!state_at||tick_now-state_at>=80){
  state_at=tick_now;
+ char lease[8]={0};
+ read_state_file("/run/user/10000/ags-edge-mode",lease,sizeof lease);
+ edge=lease[0]=='1';
  read_state_file("/run/user/10000/ags-edge-target",edge_target,sizeof(edge_target));
 }
 if(glow_fd>=0){
@@ -191,9 +208,17 @@ if(edge){
  glViewport(64,40,1152,720);glUseProgram(prog);
 }else{glViewport(0,0,1280,800);glUseProgram(prog);}
 bind(GL_TEXTURE_EXTERNAL_OES,im);glDrawArrays(GL_TRIANGLE_STRIP,0,4);check(!glGetError())
-// Do not recycle the DMA buffer until the GPU has finished sampling it.
-glFinish();
+// Hold the previous DMA frame until its own draw is complete. Bound in-flight
+// work to two frames, falling back to the synchronous path on any EGL failure.
+EGLSyncKHR current=fences?make_fence(e,EGL_SYNC_FENCE_KHR,NULL):EGL_NO_SYNC_KHR;
+if(current==EGL_NO_SYNC_KHR){fences=0;glFinish();}
 SDL_GL_SwapWindow(w);
+if(previous!=EGL_NO_SYNC_KHR){
+ if(wait_fence(e,previous,EGL_SYNC_FLUSH_COMMANDS_BIT_KHR,18000000)!=EGL_CONDITION_SATISFIED_KHR)
+    glFinish();
+ drop_fence(e,previous);
+}
+previous=current;
 if(trace)fprintf(trace,"%d %d %llu %llu %llu %llu\n",decoded,skip,
  (unsigned long long)rx,(unsigned long long)done,(unsigned long long)SDL_GetPerformanceCounter(),
  (unsigned long long)SDL_GetPerformanceFrequency());
@@ -206,4 +231,4 @@ if(!start)start=now;count++;if(now-last_hb>=500){
 }
 if(!n && pkt->size){pkt->size=0;goto again;}
 }while(left);}while(n);
-glFinish();fprintf(stderr,"input %d swaps %d ms %lu\n",in,count,SDL_GetTicks64()-start);SDL_Quit();}
+glFinish();if(previous!=EGL_NO_SYNC_KHR)drop_fence(e,previous);fprintf(stderr,"input %d swaps %d ms %lu\n",in,count,SDL_GetTicks64()-start);SDL_Quit();}

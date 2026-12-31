@@ -163,7 +163,10 @@ def start_encoder(ffmpeg, output_idx, wgc=False):
         # dark high-contrast content; multipass fullres is never used (buffers live frames).
         "-preset", "p2", "-tune", "ull", "-profile:v", "high", "-bf", "0",
         "-delay", "0", "-zerolatency", "1", "-rc-lookahead", "0",
-        "-g", "60", "-rc", "vbr", "-cq", "20", "-b:v", f"{rate}M", "-maxrate", f"{rate*2}M", "-bufsize", f"{rate*375}k",
+        # Allocate quality within a frame, without lookahead or a stream restart.
+        "-spatial-aq","1","-aq-strength","5",
+        "-g", "60", "-rc", "vbr", "-cq", "18", "-b:v", f"{rate}M",
+        "-maxrate", f"{min(16,rate*2)}M", "-bufsize", f"{rate*180}k",
         "-flush_packets", "1", "-f", "h264",
         "tcp://172.16.42.1:18944?timeout=6000000&tcp_nodelay=1&send_buffer_size=32768",
     ]

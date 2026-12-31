@@ -95,6 +95,49 @@ class Regression(unittest.TestCase):
             self.assertFalse(ags_text.deliver('test'))
             self.assertFalse(ags_text.deliver('test\n'))
             inject.assert_not_called()
+    def test_render_hint(self):
+        from unittest.mock import MagicMock
+        node=next(n for n in ast.parse(Path(__file__).with_name("usb_display_receiver.py").read_bytes()).body if getattr(n,"name","")=="RenderDemand")
+        runner=MagicMock()
+        ns=dict(subprocess=runner,log=MagicMock())
+        exec(compile(ast.Module([node],[]),"receiver","exec"),ns)
+        view=MagicMock(pid=456)
+        view.poll.return_value=None
+        d=ns["RenderDemand"](view)
+        d.sample(0,0,0)
+        d.sample(1,1,60)
+        self.assertFalse(d.enabled)
+        d.sample(2,4,55)
+        self.assertTrue(d.enabled)
+        d.sample(5,4,60)
+        self.assertTrue(d.enabled)
+        d.sample(6,4,60)
+        self.assertFalse(d.enabled)
+        self.assertEqual([x.args[0][2] for x in runner.run.call_args_list],["768","0"])
+
+    def test_power_hint(self):
+        from unittest.mock import MagicMock
+        from collections import deque
+        node=next(n for n in ast.parse(Path(__file__).with_name("tablet_control.py").read_bytes()).body if getattr(n,"name","")=="power_hint")
+        clock=MagicMock()
+        bat=MagicMock()
+        data={"capacity":"100","current_now":"-8000","online":"1"}
+        bat.__truediv__.side_effect=lambda name:MagicMock(read_text=lambda:data[name])
+        ns=dict(BAT=bat,time=clock,current_samples=deque(maxlen=31))
+        exec(compile(ast.Module([node],[]),"power","exec"),ns)
+        clock.monotonic.return_value=0
+        self.assertIn("接近满电",ns["power_hint"]())
+        data["current_now"]="-200000"
+        for i in range(2,34,2):
+            clock.monotonic.return_value=i
+            hint=ns["power_hint"]()
+        self.assertIn("净放电",hint)
+        for i,value in [(34,"0"),(36,"1")]:
+            data["online"]=value
+            clock.monotonic.return_value=i
+            hint=ns["power_hint"]()
+        self.assertIn("供电波动",hint)
+
     def test_stop(self):
         a=Agent()
         a.want=True

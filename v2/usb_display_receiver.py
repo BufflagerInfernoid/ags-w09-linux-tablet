@@ -169,7 +169,37 @@ def restore_panels():
             hidden.write_text("")
     except Exception:log.exception("local panel recovery")
 
+class RenderDemand:
+    """Request a CPU utilization floor only for our busy renderer, never globally."""
+    def __init__(self,view):
+        self.view=view
+        self.last=None
+        self.until=0
+        self.enabled=False
+        self.failed=False
+
+    def set(self,on):
+        if self.failed or on==self.enabled or self.view.poll() is not None:return
+        try:
+            subprocess.run(["uclampset","-m","768" if on else "0","-p",str(self.view.pid)],
+                           timeout=.4,check=True,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+            self.enabled=on
+        except (OSError,subprocess.SubprocessError):
+            self.failed=not self.enabled
+            log.warning("renderer scheduling hint unavailable")
+
+    def sample(self,now,skip,fps):
+        if self.last is not None and skip-self.last>=2 and fps<59:
+            self.until=now+4
+        self.last=skip
+        self.set(now<self.until)
+
 def pump(conn, view):
+    demand=RenderDemand(view)
+    try:return transfer(conn,view,demand)
+    finally:demand.set(False)
+
+def transfer(conn, view,demand):
     """Forward socket -> view stdin with idle detection and prompt stop."""
     fd = view.stdin.fileno()
     os.set_blocking(fd,False)
@@ -195,9 +225,10 @@ def pump(conn, view):
                 if prev and elapsed>prev[0]:
                     fps=round(1000*(shown-prev[1])/(elapsed-prev[0]),1)
                     mbps=round(.008*(total-prev[2])/(elapsed-prev[0]),2)
+                demand.sample(now,skip,fps)
                 prev=(elapsed,shown,total)
                 write_state("streaming","副屏显示中",frames=shown,skipped=skip,packets=inp,fps=fps,mbps=mbps,
-                            elapsed=elapsed,bytes=total,pid=view.pid)
+                            elapsed=elapsed,bytes=total,pid=view.pid,boost=demand.enabled)
         if VIEW.name=="view_sync" and now-heartbeat>4 and got_data:
             log.warning("no swap heartbeat; restarting viewer")
             return False
@@ -221,7 +252,7 @@ def pump(conn, view):
                         log.info("view exited during write rc=%s", rc)
                         return False
                     if select.select([],[fd],[],0.5)[1]:
-                        off += os.write(fd, data[off:])
+                        off += os.write(fd, memoryview(data)[off:])
                         blocked_since = None
                         continue
                     if blocked_since is None:

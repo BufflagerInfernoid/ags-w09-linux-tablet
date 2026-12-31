@@ -622,14 +622,25 @@ def sync_edge_panels(live):
         if streaming:GLib.timeout_add(300,restore_viewer,animation)
 
 from collections import deque
-current_samples=deque(maxlen=15)
+current_samples=deque(maxlen=31)
 def power_hint():
     try:
         ma=int((BAT/"current_now").read_text())//1000
-        level=(BAT/"capacity").read_text().strip()
-        current_samples.append(ma)
-        draining=len(current_samples)==15 and max(current_samples)<-30
-        return f"电量 {level}%   {ma:+} mA"+("  持续净放电" if draining else "")
+        level=int((BAT/"capacity").read_text())
+        online=(BAT/"online").read_text().strip()=="1"
+        now=time.monotonic()
+        if current_samples and now-current_samples[-1][0]>6:current_samples.clear()
+        if not current_samples or now-current_samples[-1][0]>=1.5:
+            current_samples.append((now,ma,online))
+        recent=[s for s in current_samples if now-s[0]<=60]
+        avg=round(sum(s[1] for s in recent)/len(recent))
+        flips=sum(a[2]!=b[2] for a,b in zip(recent,recent[1:]))
+        if flips>=2:hint="供电波动"
+        elif not online:hint="电池供电"
+        elif now-recent[0][0]>=25 and avg<-60:hint="净放电"
+        elif level>=98 and abs(avg)<=60:hint="接近满电"
+        else:hint="已接电"
+        return f"{level}%  {hint}  均值 {avg:+} mA"
     except (ValueError,OSError):return "电池数据暂缺"
 def update():
     power=power_hint()

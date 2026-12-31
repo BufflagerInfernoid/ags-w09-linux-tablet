@@ -6,7 +6,6 @@ from ctypes import wintypes as W
 import pathlib
 import subprocess as sp
 import threading
-import msvcrt
 import os
 import time
 import win32_display as wd
@@ -577,9 +576,13 @@ while True:
             emit_pt((px, py), out, now)
         continue
     budget = 512
+    batch_start=time.monotonic()
     while x.XPending(d) and budget > 0:
         budget -= 1
         now = time.monotonic()
+        if pending_move is not None and now-batch_start>=.002:
+            flush_move(now)
+            batch_start=now
         x.XNextEvent(d, evp)
         ck = c.cast(evp, c.POINTER(XGenericEventCookie)).contents
         et = -1
@@ -772,6 +775,7 @@ def desktop_visible():
 class Bridge:
     def __init__(self,forward_touch=False):
         self.cancel=threading.Event()
+        self.reader_proc=None
         self.forward_touch=forward_touch
         self.edge_target="volume"
         self.right_acc=self.bottom_acc=self.top_acc=0
@@ -809,6 +813,10 @@ class Bridge:
 
     def stop(self):
         self.cancel.set()
+        proc=self.reader_proc
+        if proc and proc.poll() is None:
+            try:proc.terminate()
+            except OSError:pass
         if threading.current_thread() is not self.thread:
             self.thread.join(.4)
 
@@ -1065,6 +1073,7 @@ class Bridge:
         pending=None
         try:
             proc=sp.Popen(SSH,stdin=sp.PIPE,stdout=sp.PIPE,stderr=sp.DEVNULL,creationflags=sp.CREATE_NO_WINDOW)
+            self.reader_proc=proc
             from ags_audio import muted
             audio_stop=threading.Event()
             def audio_feedback():
@@ -1084,19 +1093,12 @@ class Bridge:
             threading.Thread(target=audio_feedback,daemon=True).start()
             fd=proc.stdout.fileno()
             while not self.cancel.is_set():
-                if not c.windll.kernel32.PeekNamedPipe(
-                    c.c_void_p(msvcrt.get_osfhandle(fd)),
-                    None,0,None,c.byref(available:=W.DWORD()),None):
+                # A pipe read returns as soon as bytes arrive. stop() closes the
+                # owned SSH process, also waking a reader blocked during unplug.
+                chunk=os.read(fd,65536)
+                if not chunk:
+                    if self.cancel.is_set():break
                     raise RuntimeError("连接中断")
-                if not available.value:
-                    if proc.poll() is not None:raise RuntimeError("连接中断")
-                    self.cancel.wait(.001)
-                    continue
-                # Read everything that is already buffered in one go; the
-                # pointer moves of a batch are coalesced so only the newest
-                # position reaches SendInput.
-                chunk=os.read(fd,available.value)
-                if not chunk:raise RuntimeError("连接中断")
                 buf+=chunk.decode("utf-8","replace")
                 rows=buf.split("\n")
                 buf=rows.pop()
@@ -1132,6 +1134,7 @@ class Bridge:
                     pending=None
                 self.note_latency(time.monotonic()-started)
         finally:
+            self.reader_proc=None
             if proc:audio_stop.set()
             self.release(state["last"],state["layout"])
             if proc and proc.poll() is None:
@@ -1141,7 +1144,6 @@ class Bridge:
 
     def run(self):
         wd.u.SetThreadDpiAwarenessContext(-4)
-        c.windll.winmm.timeBeginPeriod(1)
         try:
             while not self.cancel.is_set():
                 try:
@@ -1154,4 +1156,4 @@ class Bridge:
                     self.status="触控连接中断 · 重连中"
                 self.cancel.wait(1.0)
         finally:
-            c.windll.winmm.timeEndPeriod(1)
+            self.reader_proc=None
