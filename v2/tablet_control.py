@@ -311,7 +311,7 @@ _kb_pango={}
 
 def _font(px):
     if px not in _kb_pango:
-        d=Pango.FontDescription.from_string('Sans')
+        d=Pango.FontDescription.from_string('Sans Bold')
         d.set_absolute_size(float(px)*Pango.SCALE)
         _kb_pango[px]=d
     return _kb_pango[px]
@@ -371,11 +371,11 @@ def _kb_draw(side):
             elif tag=='accent':
                 cr.set_source_rgba(.15,.39,.67,.88)
             elif tag in ('fn','space'):
-                cr.set_source_rgba(.13,.19,.28,.52 if tag=='fn' else .48)
+                cr.set_source_rgba(.08,.13,.21,.94)
             elif tag=='digit':
-                cr.set_source_rgba(.20,.28,.40,.44)
+                cr.set_source_rgba(.12,.19,.29,.94)
             else:
-                cr.set_source_rgba(.19,.26,.36,.46)
+                cr.set_source_rgba(.11,.17,.25,.94)
             cr.fill_preserve()
             cr.set_source_rgba(.60,.73,.90,.42)
             cr.set_line_width(1.0)
@@ -542,6 +542,8 @@ def input_key(widget,event):
     return True
 
 kb_da={}
+# GTK3 widgets do not own their gesture controllers. Keep both alive.
+kb_gestures={}
 for name,side in (("AGS Text","L"),("AGS Text R","R")):
     w=surface(name)
     w.set_type_hint(Gdk.WindowTypeHint.DIALOG)
@@ -558,6 +560,7 @@ for name,side in (("AGS Text","L"),("AGS Text R","R")):
     da.connect("draw",_kb_draw(side))
     w.add(da)
     g=Gtk.GestureMultiPress.new(da)
+    kb_gestures[side]=g
     g.set_button(0)
     g.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
     g.connect("pressed",lambda gest,np,x,y,s=side:_kb_pressed_cb(s,gest,np,x,y))

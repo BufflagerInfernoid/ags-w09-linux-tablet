@@ -277,7 +277,7 @@ def tablet():
                 nx=round(x+w)
             else:
                 acc+=weight
-                nx=round(x+avail*acc/total)+gap*(i+1)
+                nx=round(x+avail*acc/total)+gap*i
             out.append({'label':label,'key':key,'x':float(cx),'y':float(y),'w':float(nx-cx),'h':float(h),'tag':'key'})
             cx=nx+gap
         return out
@@ -291,7 +291,7 @@ def tablet():
         [(n+'\n'+m+'+'+k.upper(),('short',(m,k)),1) for n,m,k in quick],18,76,1244,50,8)]
     frow_keys=[dict(b,tag='fn') for b in row_items(
         [('Esc',('k','Esc'),1.35)]+[('F'+str(i),('k','F'+str(i)),1.0) for i in range(1,13)]+
-        [('Home',('k','Home'),1.25),('End',('k','End'),1.25)],18,134,1244,44,6)]
+        [(name,('k',name),1.28) for name in ('Home','End','Delete')],18,134,1244,44,6)]
 
     bot_items=row_items([
         ('Ctrl',('hold','Ctrl'),1.4),('Win',('hold','Win'),1.1),('Alt',('hold','Alt'),1.3),
@@ -301,7 +301,7 @@ def tablet():
     up_key={'label':'↑','key':('k','Up'),'x':ar_d['x'],'y':548.0,'w':ar_d['w'],'h':108.0,'tag':'key'}
 
     dig_keys=row_items([(c,('k',c),1) for c in '`1234567890-=']+
-                       [('退格',('k','Back'),1.7),('Delete',('k','Delete'),1.6)],18,188,1244,108,6)
+                       [('退格',('k','Back'),1.7)],18,188,1244,108,6)
     q_keys=row_items([('Tab',('k','Tab'),1.5)]+[(c,('k',c),1) for c in 'qwertyuiop[]']+[(chr(92),('k',chr(92)),1.5)],18,308,1244,108,6)
     a_keys=row_items([('Caps',('k','Caps'),1.8)]+[(c,('k',c),1) for c in "asdfghjkl;'"]+[('回车',('k','Enter'),2.2)],18,428,1244,108,6)
     z_left_w=(ar_l['x']-8)-18
@@ -356,9 +356,14 @@ def tablet():
         cr.close_path()
 
     pressed_vis=set()
+    flash={}
     touches=[]
     key_refs={}
     da=Gtk.DrawingArea()
+    def hide_pointer(widget):
+        widget.get_window().set_cursor(Gdk.Cursor.new_for_display(
+            widget.get_display(),Gdk.CursorType.BLANK_CURSOR))
+    da.connect('realize',hide_pointer)
     da.set_size_request(SW,SH)
     da.add_events(Gdk.EventMask.BUTTON_PRESS_MASK|Gdk.EventMask.BUTTON_RELEASE_MASK|Gdk.EventMask.TOUCH_MASK)
     win.add(da)
@@ -402,12 +407,14 @@ def tablet():
         cr.move_to(20,46)
         PangoCairo.show_layout(cr,layout)
 
+        left,top,right,bottom=cr.clip_extents()
         for k in all_static+pages['pad' if numeric else 'main']:
             x,y,w,h=k['x'],k['y'],k['w'],k['h']
+            if x>right+1 or y>bottom+1 or x+w<left-1 or y+h<top-1:continue
             lbl=key_label(k)
             tag=k['tag']
             rrect(cr,x,y,w,h,11 if tag=='fn' else 13)
-            if k['id'] in pressed_vis:
+            if k['id'] in pressed_vis or k['id'] in flash:
                 cr.set_source_rgba(.27,.56,.85,1.0)
             elif is_active(k):
                 cr.set_source_rgba(.16,.43,.66,1.0)
@@ -454,6 +461,7 @@ def tablet():
         touches.clear()
         key_refs.clear()
         pressed_vis.clear()
+        flash.clear()
         da.queue_draw()
 
     def end(*_):
@@ -469,10 +477,11 @@ def tablet():
 
     def update_ime_label():
         nonlocal state_text
+        previous=state_text
         if connected:
             tag='英文' if ime_cn is False else '中文' if ime_cn is True else '检测中'
             state_text='● USB 已连接 · '+tag
-        da.queue_draw()
+        if previous!=state_text:da.queue_draw()
 
     def do_action(act):
         nonlocal numeric,ime_cn
@@ -507,12 +516,29 @@ def tablet():
         if act[0] in ('k','hold'):return act[1]
         return None
 
+    def redraw_key(k):
+        if k['key'][1]=='Shift':
+            da.queue_draw()
+        else:
+            da.queue_draw_area(int(k['x'])-2,int(k['y'])-2,int(k['w'])+4,int(k['h'])+4)
+
+    def finish_flash(k,token):
+        kid=k['id']
+        if flash.get(kid) is token:
+            del flash[kid]
+            redraw_key(k)
+        return False
+
     def on_press(g,n_press,x,y):
         k=item_at(x,y)
         if not k:return
         act=k['key']
         touches.append([x,y,k])
         pressed_vis.add(k['id'])
+        # Keep quick taps visible across frames without delaying key-up.
+        token=object()
+        flash[k['id']]=token
+        GLib.timeout_add(110,finish_flash,k,token)
         hold_key=hold_key_of(k)
         if hold_key:
             n=key_refs.get(hold_key,0)
@@ -520,7 +546,7 @@ def tablet():
             if n==0:raw_send(['D',hold_key],True)
         if act[0] in ('quit','mode','media','short','ime_en','ime_cn'):
             if act[0]=='quit' or connected:do_action(act)
-        da.queue_draw()
+        redraw_key(k)
 
     def on_release(g,n_press,x,y):
         if not touches:return
@@ -534,7 +560,7 @@ def tablet():
                 key_refs.pop(hold_key,None)
                 raw_send(['U',hold_key],True)
             else:key_refs[hold_key]=n
-        da.queue_draw()
+        redraw_key(k)
 
     mg=Gtk.GestureMultiPress.new(da)
     mg.set_button(0)
