@@ -95,6 +95,14 @@ class Regression(unittest.TestCase):
             self.assertFalse(ags_text.deliver('test'))
             self.assertFalse(ags_text.deliver('test\n'))
             inject.assert_not_called()
+    def test_nav_keys(self):
+        from ctypes import wintypes as W
+        with patch.object(ags_text,'focused',return_value=123),patch.object(ags_text.wd.u,'GetForegroundWindow',return_value=123),patch.object(ags_text.wd.u,'MapVirtualKeyW',side_effect=lambda vk,_:vk),patch.object(ags_text.wd.u,'SendInput',return_value=2) as inject:
+            ags_text.wd.u.GetAsyncKeyState=ags_text.wd.u.GetAsyncKeyState
+            with patch.object(ags_text.wd.u,'GetAsyncKeyState',return_value=0):
+                for k in ('@esc','@tab','@up','@down','@left','@right'):
+                    self.assertTrue(ags_text.input_packet(k),k)
+                self.assertEqual(inject.call_count,6)
     def test_stop(self):
         a=Agent()
         a.want=True

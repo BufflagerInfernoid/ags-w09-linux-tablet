@@ -216,25 +216,43 @@ def open_entry():
             note.set_text("请先在电脑端开启平板触控")
             keyboard.set_label("需开启触控")
     background(lambda:request("status"),ready)
+KB_W,KH_ROW,KB_MARGIN,KSP=444,50,8,6
+KB_IN=KB_W-2*KB_MARGIN
+KB_H=5*KH_ROW+4*KSP+2*KB_MARGIN
+
+def keys_open():
+    return entry_win.get_visible() or entry_r.get_visible()
+
+def position_keys():
+    sw=Gdk.Screen.width()
+    sh=Gdk.Screen.height()
+    y=max(0,sh-KB_H-2)
+    entry_win.resize(KB_W,KB_H)
+    entry_win.move(2,y)
+    entry_r.resize(KB_W,KB_H)
+    entry_r.move(sw-2-KB_W,y)
+    return False
+
 def start_entry():
     panel.hide()
     ball.hide()
     flag.write_text("2")
     spawn("busctl","--user","call",kb_name,kb_path,kb_iface,"Hide")
     dismiss.hide()
-    entry_win.move(0,Gdk.Screen.height()-entry_win.get_size()[1])
+    position_keys()
     entry_win.show_all()
+    entry_r.show_all()
+    position_keys()
     entry_win.present()
-    entry_win.move(0,Gdk.Screen.height()-entry_win.get_preferred_height()[1])
+    GLib.timeout_add(150,position_keys)
     def refocus():
-        if entry_win.get_visible():
+        if keys_open() and not panel.get_visible():
             entry_win.get_window().focus(Gdk.CURRENT_TIME)
-
         return False
     GLib.timeout_add(450,refocus)
 
 def send_key(key):
-    if not streaming or not entry_win.get_visible():return
+    if not streaming or not keys_open():return
     try:
         with socket.socket(socket.AF_UNIX,socket.SOCK_DGRAM) as pipe:
             pipe.settimeout(.1)
@@ -245,88 +263,131 @@ def send_key(key):
 def input_key(widget,event):
     name=Gdk.keyval_name(event.keyval)
     key={"BackSpace":"back","Delete":"delete","Return":"enter","KP_Enter":"enter",
-         "Left":"left","Right":"right"}.get(name)
+         "Left":"left","Right":"right","Up":"up","Down":"down","Tab":"tab"}.get(name)
     if name=="Escape":hide();return True
     if key:send_key(key);return True
     if event.state & (Gdk.ModifierType.CONTROL_MASK|Gdk.ModifierType.MOD1_MASK):return True
     code=Gdk.keyval_to_unicode(event.keyval)
     if code and chr(code).isprintable():
         ch=chr(code)
+        if caps.get_active() and ch.isalpha():
+            ch=ch.upper()
+            caps.set_active(False)
         if ime.get_active() and ch==' ':send_key("space")
         elif ime.get_active() and ch.isascii() and ch.isalnum():send_key(ch)
         else:send_key("text:"+ch)
     return True
 
-entry_win=surface("AGS Text")
-entry_win.set_type_hint(Gdk.WindowTypeHint.DIALOG)
-entry_win.connect("key-press-event",input_key)
-entry_win.set_name("usbkeys")
+rgba=Gdk.Screen.get_default().get_rgba_visual()
+for name in ("AGS Text","AGS Text R"):
+    w=surface(name)
+    w.set_type_hint(Gdk.WindowTypeHint.DIALOG)
+    w.set_name("usbkeys")
+    if rgba is not None:w.set_visual(rgba)
+    if name=="AGS Text":entry_win=w
+    else:entry_r=w
+
 keys_css=Gtk.CssProvider()
 keys_css.load_from_data(b"""
-#usbkeys {background:#141d2a}
-#usbkeys button {background:#344154;border:0;border-radius:10px;min-height:49px;min-width:0;padding:0;box-shadow:0 2px #0a121f}
-#usbkeys label {font:22px sans-serif;color:#f2f6ff}
-#usbkeys .function {background:#243145}
-#usbkeys .function label {font:18px sans-serif;color:#d1e1fa}
-#usbkeys .accent, #usbkeys button:checked {background:#235d95}
-#usbkeys button:active {background:#4794c1}
+#usbkeys {background-color:rgba(16,23,35,0.52);border-radius:14px}
+#usbkeys button {background-color:rgba(54,70,94,0.80);border:1px solid rgba(255,255,255,0.08);border-radius:10px;min-height:0;min-width:0;padding:0;box-shadow:none}
+#usbkeys label {font:21px sans-serif;color:#f4f7ff}
+#usbkeys .function {background-color:rgba(36,49,69,0.84)}
+#usbkeys .function label {font:17px sans-serif;color:#d8e5fa}
+#usbkeys .compact label {font:14px sans-serif}
+#usbkeys .accent, #usbkeys button:checked {background-color:rgba(35,93,149,0.92)}
+#usbkeys button:active {background-color:rgba(71,148,193,0.95)}
 """)
 Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(),keys_css,810)
-deck=Gtk.Grid(column_homogeneous=True,row_homogeneous=True,column_spacing=6,row_spacing=6,margin=8)
-deck.set_size_request(Gdk.Screen.width()-16,-1)
-entry_win.add(deck)
-def keycap(label,x,y,width,callback=None,style="function",toggle=False):
-    b=Gtk.ToggleButton(label=label) if toggle else Gtk.Button(label=label)
-    b.set_can_focus(False)
-    if style:b.get_style_context().add_class(style)
-    if callback:b.connect("clicked",lambda _:callback())
-    deck.attach(b,x,y,width,1)
-    return b
+
+deck_l=Gtk.Box(orientation=Gtk.Orientation.VERTICAL,spacing=KSP,margin=KB_MARGIN)
+deck_r=Gtk.Box(orientation=Gtk.Orientation.VERTICAL,spacing=KSP,margin=KB_MARGIN)
+entry_win.add(deck_l)
+entry_r.add(deck_r)
+letters=[]
+SYMBOLS={"1":"!","2":"@","3":"#","4":"$","5":"%","6":"^","7":"&","8":"*","9":"(","0":")",
+         "q":"-","w":"=","e":"_","r":"+","t":"~","y":"[","u":"]","i":"{","o":"}","p":"|",
+         "a":"\\","s":"/","d":"'","f":"\"","g":"*","h":"#","j":"%","k":"^","l":"&",
+         "z":"(","x":")","c":"<","v":">","b":"@",";":":",",":"<",".":">","/":"?","-":"_"}
+
+def G(label,x,w,style="",kind=None,val=None):
+    return (label,x,w,style,kind,val)
+
+def letters_row(text,x0,w=59,pitch=65):
+    return [G(ch,x0+i*pitch,w,"","char",SYMBOLS.get(ch,ch)) for i,ch in enumerate(text)]
+
+def add_grid_row(box,specs,h=KH_ROW):
+    row=Gtk.Fixed()
+    row.set_size_request(KB_IN,h)
+    box.pack_start(row,False,False,0)
+    made=[]
+    for label,x,w,style,kind,val in specs:
+        b=Gtk.ToggleButton(label=label) if kind=="toggle" else Gtk.Button(label=label)
+        b.set_can_focus(False)
+        b.set_size_request(w,h)
+        for cls in style.split():
+            b.get_style_context().add_class(cls)
+        if kind=="char":
+            other=val if val is not None else label
+            letters.append((b,label,other))
+            b.connect("clicked",lambda btn:type_char(btn.get_label()))
+        elif kind=="key":
+            b.connect("clicked",lambda _,k=val:send_key(k))
+        elif kind=="fn":
+            b.connect("clicked",lambda _,fn=val:fn())
+        row.put(b,x,0)
+        made.append(b)
+    return made
+
 def type_char(ch):
     if ime.get_active() and ch.isascii() and ch.isalnum() and not ch.isupper():
         send_key(ch)
     elif ime.get_active() and ch==" ":send_key("space")
     else:send_key("text:"+ch)
     if caps.get_active():caps.set_active(False)
-def switch_ime():
-    ime.set_active(True)
-    send_key("shift")
-ime=keycap("电脑拼音",0,4,3,toggle=True)
-keycap("中/英",3,4,3,switch_ime)
-space=keycap("空格",6,4,11,lambda:type_char(" "),"")
-keycap("←",17,4,2,lambda:send_key("left"))
-keycap("→",19,4,2,lambda:send_key("right"))
-keycap("收起",21,4,3,lambda:hide())
-keycap("退格",21,0,3,lambda:send_key("back"))
-symbols=keycap("#+=",0,1,2,toggle=True)
-keycap("删除",22,1,2,lambda:send_key("delete"))
-keycap("@",0,2,3,lambda:type_char("@"))
-keycap("回车",21,2,3,lambda:send_key("enter"),"accent")
-caps=keycap("⇧",0,3,4,toggle=True)
-letters=[]
-for row,(offset,chars,alt) in enumerate([(1,"1234567890","!@#$%^&*()"),
-        (2,"qwertyuiop","-=[]\\;',./"),(3,"asdfghjkl","_+{}|:\"<>"),
-        (4,"zxcvbnm,./","~`¥€【】、？！…")]):
-    assert len(chars)==len(alt)
-    for i,(ch,other) in enumerate(zip(chars,alt)):
-        b=keycap(ch,offset+2*i,row,2,style="")
-        b.connect("clicked",lambda button:type_char(button.get_label()))
-        letters.append((b,ch,other))
+
+add_grid_row(deck_l,letters_row("12345",16)+[G("Esc",341,87,"function","key","esc")])
+add_grid_row(deck_l,[G("Tab",0,43,"function compact","key","tab")]+letters_row("qwert",49))
+ime=add_grid_row(deck_l,[G("英文",0,59,"function compact","toggle")]+letters_row("asdfg",65))[0]
+caps=add_grid_row(deck_l,[G("⇧",0,92,"function","toggle")]+letters_row("zxcv",98))[0]
+row4_l=add_grid_row(deck_l,[G("#+=",0,92,"function","toggle"),G("空格",98,330,"","fn",lambda:type_char(" "))])
+symbols=row4_l[0]
+space=row4_l[1]
+
+add_grid_row(deck_r,letters_row("67890",0)+[G("退格",328,100,"function","key","back")])
+add_grid_row(deck_r,letters_row("yuiop",32)+[G("-",357,71,"","char","_")])
+add_grid_row(deck_r,letters_row("hjkl;",49)+[G("回车",374,54,"accent compact","key","enter")])
+add_grid_row(deck_r,letters_row("bnm,./",16))
+row4_r=add_grid_row(deck_r,[
+    G("空格",0,148,"","fn",lambda:type_char(" ")),
+    G("←",154,64,"function","key","left"),
+    G("↑",224,64,"function","key","up"),
+    G("↓",294,64,"function","key","down"),
+    G("→",364,64,"function","key","right"),
+])
+space_r=row4_r[0]
+
 def redraw_keys(*_):
     for b,ch,other in letters:
         if symbols.get_active():label=other
-        elif caps.get_active():label=ch.upper() if ch.isalpha() else {",":"<",".":">","/":"?"}.get(ch,other)
-        elif ime.get_active():label={",":"，",".":"。"}.get(ch,ch)
+        elif caps.get_active():label=ch.upper() if ch.isalpha() else {",": "<",".":">","/":"?","-":"_"}.get(ch,other)
+        elif ime.get_active():label="，" if ch=="," else "。" if ch=="." else ch
         else:label=ch
         b.set_label(label)
     symbols.set_label("ABC" if symbols.get_active() else "#+=")
     space.set_label("空格选字" if ime.get_active() else "空格")
+    space_r.set_label("空格选字" if ime.get_active() else "空格")
+    ime.set_label("拼音" if ime.get_active() else "英文")
 ime.connect("toggled",redraw_keys)
 caps.connect("toggled",redraw_keys)
 symbols.connect("toggled",redraw_keys)
-entry_win.connect("delete-event",lambda *_:(hide(),True)[1])
+redraw_keys()
+for w in (entry_win,entry_r):
+    w.connect("delete-event",lambda *_:(hide(),True)[1])
+    w.connect("key-press-event",input_key)
+
 def toggle_keyboard(hide_only=False):
-    if entry_win.get_visible():hide();return
+    if keys_open():hide();return
     if streaming and not hide_only:
         open_entry()
         return
@@ -464,7 +525,7 @@ def independent_keys():
     try:return '@ags-fullkeys-'+str(__import__('os').getuid()) in pathlib.Path('/proc/net/unix').read_text()
     except OSError:return False
 def sync_orb():
-    visible=not (panel.get_visible() or entry_win.get_visible() or
+    visible=not (panel.get_visible() or keys_open() or
                  (dashboard and dashboard.win.get_visible()) or independent_keys())
     if not visible:
         if ball.get_visible():ball.hide()
@@ -510,11 +571,12 @@ def hide():
     global animation
     animation+=1
     if dashboard is not None:dashboard.hide()
-    if entry_win.get_visible():
+    if keys_open():
         caps.set_active(False)
         symbols.set_active(False)
         space.set_label("空格")
         entry_win.hide()
+        entry_r.hide()
         ime.set_active(False)
         spawn("busctl","--user","call",kb_name,kb_path,kb_iface,"Hide")
     flag.write_text("0")
@@ -523,7 +585,7 @@ def hide():
     if streaming:GLib.timeout_add(180,restore_viewer,animation)
 def open_panel(name="控制中心"):
     global frost,animation
-    if entry_win.get_visible():hide()
+    if keys_open():hide()
     if dashboard is not None:dashboard.hide()
     if panel.get_visible() and name=="控制中心":
         hide()
@@ -670,7 +732,8 @@ def update():
         info.set_text(time.strftime("%H:%M")+"   "+power+"   "+("USB 副屏" if streaming else "本机桌面"))
     return True
 def dispatch(key):
-    if key in ("keys-open","keys-closed"):sync_orb()
+    if key=="keys-open":hide()
+    elif key=="keys-closed":sync_orb()
     elif key=="entry":open_entry()
     elif key=="hide":hide()
     elif key=="usb":
