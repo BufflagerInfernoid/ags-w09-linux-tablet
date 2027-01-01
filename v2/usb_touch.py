@@ -236,6 +236,7 @@ edge_stroke = False
 top_tap_at = 0.0
 left_tap_at = 0.0
 last_edge_on = False
+last_live = time.monotonic()
 
 
 ctrl_count = 0
@@ -297,9 +298,16 @@ keys=socket.socket(socket.AF_UNIX,socket.SOCK_DGRAM)
 keys.setblocking(False)
 keys.bind("\0ags-entry-"+str(os.getuid()))
 import base64
+KB_TOP=409
+KB_LR=447
+KB_RL=823
+
 def typing():
     try:return FLAG.read_text().strip()=="2"
     except OSError:return False
+
+def in_kb(x,y):
+    return y>=KB_TOP and (x<=KB_LR or x>=KB_RL)
 def set_edge_active(strip,x=0,y=0):
     if not globals().get("glow"):return
     try:glow.sendto(f"{strip} {int(x)} {int(y)}".encode(),"\0ags-glow-10000")
@@ -383,7 +391,7 @@ def end_multi(now):
 
 def begin_stroke(x, y, now):
     global gest, edge_stroke, blocked, edge_grab
-    if edge_active() and edge_strip(x, y) != "center" and not (x>=1210 and 80<=y<=145):
+    if edge_active() and not typing() and edge_strip(x, y) != "center" and not (x>=1210 and 80<=y<=145):
         st = edge_strip(x, y)
         gest = {"strip": st, "sx": x, "sy": y, "lx": x, "ly": y,
                 "t": now, "acc": 0, "emit_t": now, "fired": False,
@@ -400,7 +408,7 @@ def begin_stroke(x, y, now):
     edge_stroke = False
     edge_grab = False
     try:
-        blocked = FLAG.read_text().strip() == "1" or LOCAL_FLAG.exists() or (x >= 1210 and 80 <= y <= 145)
+        blocked = FLAG.read_text().strip() == "1" or LOCAL_FLAG.exists() or (x >= 1210 and 80 <= y <= 145) or (typing() and in_kb(x, y))
     except OSError:
         pass
     pt = to_pc(x, y) if edge_active() else (x, y)
@@ -535,10 +543,24 @@ def flush_move(now):
     emitted = (1, pt[0], pt[1])
 
 
+def service_io():
+    if select.select([0],[],[],0)[0]:
+        feedback=os.read(0,128)
+        if not feedback:return False
+        try:glow.sendto(b"M"+feedback[-1:],b"\0ags-glow-10000")
+        except OSError:pass
+    if select.select([keys],[],[],0)[0]:
+        raw=keys.recv(1024)
+        if typing() and raw:print("K "+base64.b64encode(raw).decode(),flush=True)
+    return True
+
+
 while True:
     now = time.monotonic()
     if now >= alive:
-        if not streaming():
+        if streaming():
+            last_live=now
+        elif now-last_live>6.0:
             break
         alive = now + 1.0
         if edge_enabled():
@@ -552,26 +574,10 @@ while True:
         ctrl("T " + (tgt if edge_on else "edge_off"))
         if not edge_on:
             clear_edge_active()
-    if select.select([0],[],[],0)[0]:
-        feedback=os.read(0,128)
-        if not feedback:break
-        try:glow.sendto(b"M"+feedback[-1:],b"\0ags-glow-10000")
-        except OSError:pass
-    if select.select([keys],[],[],0)[0]:
-        raw=keys.recv(1024)
-        if typing() and raw:print("K "+base64.b64encode(raw).decode(),flush=True)
-    if typing():
-        if touches or left_button:
-            touches.clear();tpos.clear();tstart.clear()
-            multi=gest=primary=None
-            blocked=edge_stroke=edge_grab=left_button=False
-            emit_pt((px,py),0,now)
-        while x.XPending(d):x.XNextEvent(d,evp)
-        select.select([fd,keys,0],[],[],.03)
-        continue
+    if not service_io():break
     check_long_press(now)
     if x.XPending(d) == 0:
-        select.select([fd,0], [], [], .05)
+        select.select([fd,0,keys], [], [], .05)
         if now - stamp > .5:
             out = 0 if (blocked or edge_stroke) else (1 if (touches or left_button) else 0)
             emit_pt((px, py), out, now)
@@ -1109,7 +1115,7 @@ class Bridge:
                         if self.forward_touch and len(parts)==2 and not self.cancel.is_set():
                             try:
                                 from ags_text import input_packet
-                                self.status="已发送到副屏" if input_packet(base64.b64decode(parts[1],validate=True).decode()) else "请先聚焦副屏输入框"
+                                self.status="已发送到电脑" if input_packet(base64.b64decode(parts[1],validate=True).decode()) else "请先聚焦电脑输入框"
                             except Exception:self.status="输入未发送"
                         continue
                     if parts[0] in ("G","T","C","E"):

@@ -87,11 +87,17 @@ def new_gest(strip, x, y, now):
 # A3 gone: a small movement scrolls right away
 reset(); new_gest("right", 1240, 400, 10.0)
 ns["move_stroke"](1240, 404, 10.05)
-check("wheel has no dead zone (4 px scrolls)", any(e.startswith("G right") for e in emitted), str(emitted))
+check("4 px jitter stays a tap", not emitted, str(emitted))
+ns["move_stroke"](1240, 415, 10.07)
+check("crossing tap slop keeps full distance", "G right 15" in emitted, str(emitted))
 
 # wheel flushes within 12 ms
 reset(); new_gest("right", 1240, 400, 11.0)
-ns["move_stroke"](1240, 402, 11.02)
+ns["move_stroke"](1240, 414, 11.002)
+emitted.clear()
+ns["move_stroke"](1240, 416, 11.009)
+check("no early flush", not emitted, str(emitted))
+ns["move_stroke"](1240, 417, 11.015)
 check("wheel flushes at 12 ms", any(e.startswith("G right") for e in emitted), str(emitted))
 
 # B4 tap: finger stays within 12 px
@@ -113,9 +119,9 @@ check("B3 left strip tap is gone", not any(e.startswith("C ") for e in emitted),
 
 # B5: the long press must not swallow the volume adjustment
 reset(); new_gest("top", 600, 20, 30.0)
-ns["move_stroke"](604, 20, 30.2)
+ns["move_stroke"](620, 20, 30.2)
 check("top strip swipe still adjusts", any(e.startswith("G top") for e in emitted), str(emitted))
-ns["move_stroke"](604, 20, 31.5)
+ns["move_stroke"](620, 20, 31.5)
 check("B5 mute does not fire after an adjustment", "C mute" not in emitted, str(emitted))
 
 # B5: a real long press still mutes
@@ -144,12 +150,14 @@ import usb_touch as ut  # noqa: E402
 
 keys: list[tuple] = []
 class FakeUser:
+    def GetForegroundWindow(self):return 123
     def keybd_event(self,*args):pass
 class FakeDesktop:
     u=FakeUser()
     def vdd_screen(self):return ('test','Virtual Display Driver',1,(0,1600,1280,800,60))
     def orientation(self,name):return 0
 ut.wd=FakeDesktop()
+ut.focused=lambda:123
 ut.key_combo = lambda *vks: keys.append(vks)
 ut.send_input_ev = lambda data, flags: None
 ut.inject = lambda pos, flags, v=None: None

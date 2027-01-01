@@ -216,22 +216,281 @@ def open_entry():
             note.set_text("请先在电脑端开启平板触控")
             keyboard.set_label("需开启触控")
     background(lambda:request("status"),ready)
-KB_W,KH_ROW,KB_MARGIN,KSP=444,50,8,6
-KB_IN=KB_W-2*KB_MARGIN
-KB_H=5*KH_ROW+4*KSP+2*KB_MARGIN
+gi.require_version("Pango","1.0")
+gi.require_version("PangoCairo","1.0")
+from gi.repository import Pango, PangoCairo
+
+KB_L_POS=(3,411,442,371)
+KB_R_POS=(825,411,450,371)
+KB_PANEL_R=27
+_st_ime=[False]
+_st_caps=[False]
+_st_sym=[False]
+_kb_owns_compositor=False
+_kb_win_rect={'L':KB_L_POS,'R':KB_R_POS}
+
+SYMBOLS={"1":"!","2":"@","3":"#","4":"$","5":"%","6":"^","7":"&","8":"*","9":"(","0":")",
+         "q":"-","w":"=","e":"_","r":"+","t":"~","y":"[","u":"]","i":"{","o":"}","p":"|",
+         "a":"\\","s":"/","d":"'","f":"\"","g":"*","h":"#","j":"%","k":"^","l":"&",
+         "z":"(","x":")","c":"<","v":">","b":"@",";":":",",":"<",".":">","/":"?","-":"_"}
+
+_ARC_X0=46.0
+_ARC_PITCH=67.0
+_ARC_STAG=[0.0,0.0,12.0,23.0,18.0]
+_ARC_YROW=[459.0,519.0,593.0,667.0,742.0]
+_ARC_TILT=[3.5,3.5,3.0,1.5,0.0]
+_ARC_BOW=[15.0,15.0,13.0,9.0,0.0]
+
+def _arc_left(cc,r):
+    x=_ARC_X0+cc*_ARC_PITCH+_ARC_STAG[r]
+    t=(cc-2.5)/2.5
+    y=_ARC_YROW[r]+_ARC_TILT[r]*(cc-2.5)+_ARC_BOW[r]*(t*t)
+    return x,y
+
+_ARC_ROWS_L=[
+    [(0,'1',46,36,'digit'),(1,'2',46,36,'digit'),(2,'3',46,36,'digit'),(3,'4',46,36,'digit'),(4,'5',46,36,'digit'),(5,'Esc',50,36,'fn')],
+    [(0,'Tab',58,56,'fn'),(1,'q',58,56,'key'),(2,'w',58,56,'key'),(3,'e',58,56,'key'),(4,'r',58,56,'key'),(5,'t',58,56,'key')],
+    [(0,'英文',58,56,'fn'),(1,'a',58,56,'key'),(2,'s',58,56,'key'),(3,'d',58,56,'key'),(4,'f',58,56,'key'),(5,'g',58,56,'key')],
+    [(0,'Shift',58,56,'fn'),(1,'z',58,56,'key'),(2,'x',58,56,'key'),(3,'c',58,56,'key'),(4,'v',58,56,'key'),(5,'(',54,56,'key')],
+    [(0,'#+=',58,52,'fn'),(1.65,'空格',156,52,'space'),(4.85,'收起',58,52,'fn')],
+]
+_ARC_ROWS_R=[
+    [(0,'6',46,36,'digit'),(1,'7',46,36,'digit'),(2,'8',46,36,'digit'),(3,'9',46,36,'digit'),(4,'0',46,36,'digit'),(5,'退格',50,36,'fn')],
+    [(0,'y',58,56,'key'),(1,'u',58,56,'key'),(2,'i',58,56,'key'),(3,'o',58,56,'key'),(4,'p',58,56,'key'),(5,'-',54,56,'key')],
+    [(0,'h',58,56,'key'),(1,'j',58,56,'key'),(2,'k',58,56,'key'),(3,'l',58,56,'key'),(4,';',58,56,'key'),(5,'回车',56,56,'accent')],
+    [(0,'b',58,56,'key'),(1,'n',58,56,'key'),(2,'m',58,56,'key'),(3,',',58,56,'key'),(4,'.',58,56,'key'),(5,'/',54,56,'key')],
+    [(0.35,'空格',130,52,'space'),(2.15,'←',50,52,'fn'),(3.12,'↑',50,52,'fn'),(4.09,'↓',50,52,'fn'),(5.06,'→',50,52,'fn')],
+]
+
+def _build_keys(specs,side):
+    out=[]
+    wx,wy,ww,wh=_kb_win_rect[side]
+    arrows={'←':'left','↑':'up','↓':'down','→':'right'}
+    for r,row in enumerate(specs):
+        for cc,base,bw,bh,tag in row:
+            if r==0:bw,bh=56,44
+            if side=='L':
+                cx,cy=_arc_left(cc,r)
+            else:
+                lcx,lcy=_arc_left(5.0-cc,r)
+                cx,cy=1280.0-lcx,lcy
+            x,y=cx-wx-bw/2.0,cy-wy-bh/2.0
+            if tag=='digit' or (len(base)==1 and base.isascii() and base.isalnum()):
+                kind,kid='char','char:'+base
+            elif tag=='space':
+                kind,kid='space','space'
+            elif base=='英文':
+                kind,kid='toggle_ime','toggle_ime'
+            elif base=='Shift':
+                kind,kid='toggle_caps','toggle_caps'
+            elif base=='#+=':
+                kind,kid='toggle_sym','toggle_sym'
+            elif base=='收起':
+                kind,kid='hide','hide'
+            elif base in arrows:
+                kind,kid='key:'+arrows[base],'key:'+arrows[base]
+            elif base=='Tab':
+                kind,kid='key:tab','key:tab'
+            elif base=='Esc':
+                kind,kid='key:esc','key:esc'
+            elif base=='退格':
+                kind,kid='key:back','key:back'
+            elif base=='回车':
+                kind,kid='key:enter','key:enter'
+            else:
+                kind,kid='char','char:'+base
+            out.append({'base':base,'tag':tag,'kind':kind,'id':kid,
+                        'x':x,'y':y,'w':float(bw),'h':float(bh)})
+    return out
+
+_kb_keys={'L':_build_keys(_ARC_ROWS_L,'L'),'R':_build_keys(_ARC_ROWS_R,'R')}
+_kb_pressed=set()
+_kb_counts={}
+_kb_touches={'L':[],'R':[]}
+_kb_pango={}
+
+def _font(px):
+    if px not in _kb_pango:
+        d=Pango.FontDescription.from_string('Sans')
+        d.set_absolute_size(float(px)*Pango.SCALE)
+        _kb_pango[px]=d
+    return _kb_pango[px]
+
+def _kb_label(k):
+    kind=k['kind']
+    base=k['base']
+    if kind=='toggle_ime':return '拼音' if _st_ime[0] else '英文'
+    if kind=='toggle_sym':return 'ABC' if _st_sym[0] else '#+='
+    if kind=='space':return '空格'
+    if kind=='char':
+        other=SYMBOLS.get(base,base)
+        if _st_sym[0]:return other
+        if _st_caps[0] and base.isalpha():return base.upper()
+        if _st_ime[0] and base in (',','.'):return '，' if base==',' else '。'
+        return base
+    return base
+
+def _kb_active(k):
+    kind=k['kind']
+    return (kind=='toggle_ime' and _st_ime[0]) or (kind=='toggle_caps' and _st_caps[0]) or (kind=='toggle_sym' and _st_sym[0])
+
+def _round_rect(cr,x,y,w,h,r):
+    cr.new_sub_path()
+    cr.arc(x+w-r,y+r,r,math.pi*1.5,2*math.pi)
+    cr.arc(x+w-r,y+h-r,r,0,math.pi*0.5)
+    cr.arc(x+r,y+h-r,r,math.pi*0.5,math.pi)
+    cr.arc(x+r,y+r,r,math.pi,math.pi*1.5)
+    cr.close_path()
+
+def _kb_draw(side):
+    ww,wh=_kb_win_rect[side][2],_kb_win_rect[side][3]
+    def draw(widget,cr):
+        # Clear previous frame, including rounded corners. Never sample our own pixels.
+        cr.save()
+        cr.set_operator(cairo.OPERATOR_SOURCE)
+        cr.set_source_rgba(.04,.08,.14,0 if widget.get_screen().is_composited() else 1)
+        cr.paint()
+        cr.restore()
+        grad=cairo.LinearGradient(0,0,0,wh)
+        grad.add_color_stop_rgba(0,.05,.10,.18,.16)
+        grad.add_color_stop_rgba(1,.07,.12,.21,.22)
+        cr.set_source(grad)
+        cr.paint()
+        _round_rect(cr,.75,.75,ww-1.5,wh-1.5,KB_PANEL_R-1)
+        cr.set_source_rgba(.60,.75,.94,.34)
+        cr.set_line_width(1.4)
+        cr.stroke()
+        for k in _kb_keys[side]:
+            x,y,w,h=k['x'],k['y'],k['w'],k['h']
+            tag=k['tag']
+            _round_rect(cr,x,y,w,h,12 if h<44 else 13)
+            if k['id'] in _kb_pressed:
+                cr.set_source_rgba(.28,.55,.84,.93)
+            elif _kb_active(k):
+                cr.set_source_rgba(.15,.42,.69,.88)
+            elif tag=='accent':
+                cr.set_source_rgba(.15,.39,.67,.88)
+            elif tag in ('fn','space'):
+                cr.set_source_rgba(.13,.19,.28,.52 if tag=='fn' else .48)
+            elif tag=='digit':
+                cr.set_source_rgba(.20,.28,.40,.44)
+            else:
+                cr.set_source_rgba(.19,.26,.36,.46)
+            cr.fill_preserve()
+            cr.set_source_rgba(.60,.73,.90,.42)
+            cr.set_line_width(1.0)
+            cr.stroke()
+            label=_kb_label(k)
+            if tag=='digit':px=18
+            elif tag=='fn':px=14
+            elif tag=='accent':px=16
+            elif tag=='space':px=14
+            elif label in ('←','↑','↓','→'):px=19
+            else:px=21
+            layout=PangoCairo.create_layout(cr)
+            layout.set_font_description(_font(px))
+            layout.set_text(label,-1)
+            _,ink=layout.get_pixel_extents()
+            tx=x+(w-ink.width)/2-ink.x
+            ty=y+(h-ink.height)/2-ink.y
+            cr.set_source_rgba(0,0,0,.7)
+            cr.move_to(tx,ty+1)
+            PangoCairo.show_layout(cr,layout)
+            cr.set_source_rgba(.98,.99,1.0,1.0)
+            cr.move_to(tx,ty)
+            PangoCairo.show_layout(cr,layout)
+        return True
+    return draw
 
 def keys_open():
     return entry_win.get_visible() or entry_r.get_visible()
 
 def position_keys():
-    sw=Gdk.Screen.width()
-    sh=Gdk.Screen.height()
-    y=max(0,sh-KB_H-2)
-    entry_win.resize(KB_W,KB_H)
-    entry_win.move(2,y)
-    entry_r.resize(KB_W,KB_H)
-    entry_r.move(sw-2-KB_W,y)
+    for w,(x,y,ww,wh) in ((entry_win,KB_L_POS),(entry_r,KB_R_POS)):
+        w.move(x,y)
+        w.resize(ww,wh)
+        rounded(w,KB_PANEL_R)
     return False
+
+def _kb_composite(enable):
+    # The video receiver owns the session preference. Borrow it only while typing.
+    global _kb_owns_compositor
+    args=('xfconf-query','-c','xfwm4','-p','/general/use_compositing')
+    try:
+        if enable and not _kb_owns_compositor and command(*args)=='false':
+            command(*args,'-s','true')
+            _kb_owns_compositor=True
+        elif not enable and _kb_owns_compositor:
+            if streaming and pathlib.Path('/run/user/10000/usb-display/compositor.orig').exists():
+                command(*args,'-s','false')
+            _kb_owns_compositor=False
+    except (OSError,subprocess.SubprocessError) as exc:
+        print('keyboard compositor:',exc,file=sys.stderr,flush=True)
+
+def _kb_clear_touches(side=None):
+    sides=[side] if side else ['L','R']
+    for s in sides:
+        for _,_,kid in _kb_touches[s]:
+            _kb_counts[kid]=_kb_counts.get(kid,1)-1
+            if _kb_counts[kid]<=0:
+                _kb_counts.pop(kid,None)
+                _kb_pressed.discard(kid)
+        _kb_touches[s]=[]
+    if side is None:_kb_pressed.clear()
+    kb_da['L'].queue_draw()
+    kb_da['R'].queue_draw()
+
+def _kb_activate(k):
+    global streaming
+    kind=k['kind']
+    if kind=='char':
+        ch=_kb_label(k)
+        type_char(ch)
+    elif kind.startswith('key:'):
+        send_key(kind[4:])
+    elif kind=='toggle_ime':
+        _st_ime[0]=not _st_ime[0]
+        send_key('ime:cn' if _st_ime[0] else 'ime:en')
+        _st_caps[0]=False
+    elif kind=='toggle_caps':
+        _st_caps[0]=not _st_caps[0]
+    elif kind=='toggle_sym':
+        _st_sym[0]=not _st_sym[0]
+    elif kind=='space':
+        type_char(' ')
+    elif kind=='hide':
+        hide()
+        return
+    kb_da['L'].queue_draw()
+    kb_da['R'].queue_draw()
+
+def _kb_hit(side,x,y):
+    for k in _kb_keys[side]:
+        if k['x']<=x<=k['x']+k['w'] and k['y']<=y<=k['y']+k['h']:
+            return k
+    return None
+
+def _kb_pressed_cb(side,g,n_press,x,y):
+    k=_kb_hit(side,x,y)
+    if not k:return
+    _kb_touches[side].append((x,y,k['id']))
+    kid=k['id']
+    _kb_counts[kid]=_kb_counts.get(kid,0)+1
+    if _kb_counts[kid]==1:
+        _kb_pressed.add(kid)
+        _kb_activate(k)
+    kb_da[side].queue_draw()
+
+def _kb_released_cb(side,g,n_press,x,y):
+    ts=_kb_touches[side]
+    if not ts:return
+    idx=min(range(len(ts)),key=lambda i:(ts[i][0]-x)**2+(ts[i][1]-y)**2)
+    _,_,kid=ts.pop(idx)
+    _kb_counts[kid]=_kb_counts.get(kid,1)-1
+    if _kb_counts[kid]<=0:
+        _kb_counts.pop(kid,None)
+        _kb_pressed.discard(kid)
+    kb_da[side].queue_draw()
 
 def start_entry():
     panel.hide()
@@ -239,17 +498,12 @@ def start_entry():
     flag.write_text("2")
     spawn("busctl","--user","call",kb_name,kb_path,kb_iface,"Hide")
     dismiss.hide()
+    _kb_composite(True)
     position_keys()
     entry_win.show_all()
     entry_r.show_all()
     position_keys()
-    entry_win.present()
     GLib.timeout_add(150,position_keys)
-    def refocus():
-        if keys_open() and not panel.get_visible():
-            entry_win.get_window().focus(Gdk.CURRENT_TIME)
-        return False
-    GLib.timeout_add(450,refocus)
 
 def send_key(key):
     if not streaming or not keys_open():return
@@ -258,7 +512,16 @@ def send_key(key):
             pipe.settimeout(.1)
             pipe.sendto(("@"+key).encode(),chr(0)+"ags-entry-10000")
     except OSError:
-        space.set_label("请开启电脑端触控")
+        note.set_text("请开启电脑端触控")
+
+def type_char(ch):
+    if _st_ime[0] and ch.isascii() and (ch.islower() or ch.isdigit()):
+        send_key('cn:'+ch)
+    elif _st_ime[0] and ch==" ":
+        send_key("space")
+    else:
+        send_key("text:"+ch)
+    _st_caps[0]=False
 
 def input_key(widget,event):
     name=Gdk.keyval_name(event.keyval)
@@ -270,121 +533,41 @@ def input_key(widget,event):
     code=Gdk.keyval_to_unicode(event.keyval)
     if code and chr(code).isprintable():
         ch=chr(code)
-        if caps.get_active() and ch.isalpha():
+        if _st_caps[0] and ch.isalpha():
             ch=ch.upper()
-            caps.set_active(False)
-        if ime.get_active() and ch==' ':send_key("space")
-        elif ime.get_active() and ch.isascii() and ch.isalnum():send_key(ch)
-        else:send_key("text:"+ch)
+            _st_caps[0]=False
+        type_char(ch)
+        kb_da['L'].queue_draw()
+        kb_da['R'].queue_draw()
     return True
 
-rgba=Gdk.Screen.get_default().get_rgba_visual()
-for name in ("AGS Text","AGS Text R"):
+kb_da={}
+for name,side in (("AGS Text","L"),("AGS Text R","R")):
     w=surface(name)
     w.set_type_hint(Gdk.WindowTypeHint.DIALOG)
-    w.set_name("usbkeys")
-    if rgba is not None:w.set_visual(rgba)
-    if name=="AGS Text":entry_win=w
-    else:entry_r=w
-
-keys_css=Gtk.CssProvider()
-keys_css.load_from_data(b"""
-#usbkeys {background-color:rgba(16,23,35,0.52);border-radius:14px}
-#usbkeys button {background-color:rgba(54,70,94,0.80);border:1px solid rgba(255,255,255,0.08);border-radius:10px;min-height:0;min-width:0;padding:0;box-shadow:none}
-#usbkeys label {font:21px sans-serif;color:#f4f7ff}
-#usbkeys .function {background-color:rgba(36,49,69,0.84)}
-#usbkeys .function label {font:17px sans-serif;color:#d8e5fa}
-#usbkeys .compact label {font:14px sans-serif}
-#usbkeys .accent, #usbkeys button:checked {background-color:rgba(35,93,149,0.92)}
-#usbkeys button:active {background-color:rgba(71,148,193,0.95)}
-""")
-Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(),keys_css,810)
-
-deck_l=Gtk.Box(orientation=Gtk.Orientation.VERTICAL,spacing=KSP,margin=KB_MARGIN)
-deck_r=Gtk.Box(orientation=Gtk.Orientation.VERTICAL,spacing=KSP,margin=KB_MARGIN)
-entry_win.add(deck_l)
-entry_r.add(deck_r)
-letters=[]
-SYMBOLS={"1":"!","2":"@","3":"#","4":"$","5":"%","6":"^","7":"&","8":"*","9":"(","0":")",
-         "q":"-","w":"=","e":"_","r":"+","t":"~","y":"[","u":"]","i":"{","o":"}","p":"|",
-         "a":"\\","s":"/","d":"'","f":"\"","g":"*","h":"#","j":"%","k":"^","l":"&",
-         "z":"(","x":")","c":"<","v":">","b":"@",";":":",",":"<",".":">","/":"?","-":"_"}
-
-def G(label,x,w,style="",kind=None,val=None):
-    return (label,x,w,style,kind,val)
-
-def letters_row(text,x0,w=59,pitch=65):
-    return [G(ch,x0+i*pitch,w,"","char",SYMBOLS.get(ch,ch)) for i,ch in enumerate(text)]
-
-def add_grid_row(box,specs,h=KH_ROW):
-    row=Gtk.Fixed()
-    row.set_size_request(KB_IN,h)
-    box.pack_start(row,False,False,0)
-    made=[]
-    for label,x,w,style,kind,val in specs:
-        b=Gtk.ToggleButton(label=label) if kind=="toggle" else Gtk.Button(label=label)
-        b.set_can_focus(False)
-        b.set_size_request(w,h)
-        for cls in style.split():
-            b.get_style_context().add_class(cls)
-        if kind=="char":
-            other=val if val is not None else label
-            letters.append((b,label,other))
-            b.connect("clicked",lambda btn:type_char(btn.get_label()))
-        elif kind=="key":
-            b.connect("clicked",lambda _,k=val:send_key(k))
-        elif kind=="fn":
-            b.connect("clicked",lambda _,fn=val:fn())
-        row.put(b,x,0)
-        made.append(b)
-    return made
-
-def type_char(ch):
-    if ime.get_active() and ch.isascii() and ch.isalnum() and not ch.isupper():
-        send_key(ch)
-    elif ime.get_active() and ch==" ":send_key("space")
-    else:send_key("text:"+ch)
-    if caps.get_active():caps.set_active(False)
-
-add_grid_row(deck_l,letters_row("12345",16)+[G("Esc",341,87,"function","key","esc")])
-add_grid_row(deck_l,[G("Tab",0,43,"function compact","key","tab")]+letters_row("qwert",49))
-ime=add_grid_row(deck_l,[G("英文",0,59,"function compact","toggle")]+letters_row("asdfg",65))[0]
-caps=add_grid_row(deck_l,[G("⇧",0,92,"function","toggle")]+letters_row("zxcv",98))[0]
-row4_l=add_grid_row(deck_l,[G("#+=",0,92,"function","toggle"),G("空格",98,330,"","fn",lambda:type_char(" "))])
-symbols=row4_l[0]
-space=row4_l[1]
-
-add_grid_row(deck_r,letters_row("67890",0)+[G("退格",328,100,"function","key","back")])
-add_grid_row(deck_r,letters_row("yuiop",32)+[G("-",357,71,"","char","_")])
-add_grid_row(deck_r,letters_row("hjkl;",49)+[G("回车",374,54,"accent compact","key","enter")])
-add_grid_row(deck_r,letters_row("bnm,./",16))
-row4_r=add_grid_row(deck_r,[
-    G("空格",0,148,"","fn",lambda:type_char(" ")),
-    G("←",154,64,"function","key","left"),
-    G("↑",224,64,"function","key","up"),
-    G("↓",294,64,"function","key","down"),
-    G("→",364,64,"function","key","right"),
-])
-space_r=row4_r[0]
-
-def redraw_keys(*_):
-    for b,ch,other in letters:
-        if symbols.get_active():label=other
-        elif caps.get_active():label=ch.upper() if ch.isalpha() else {",": "<",".":">","/":"?","-":"_"}.get(ch,other)
-        elif ime.get_active():label="，" if ch=="," else "。" if ch=="." else ch
-        else:label=ch
-        b.set_label(label)
-    symbols.set_label("ABC" if symbols.get_active() else "#+=")
-    space.set_label("空格选字" if ime.get_active() else "空格")
-    space_r.set_label("空格选字" if ime.get_active() else "空格")
-    ime.set_label("拼音" if ime.get_active() else "英文")
-ime.connect("toggled",redraw_keys)
-caps.connect("toggled",redraw_keys)
-symbols.connect("toggled",redraw_keys)
-redraw_keys()
-for w in (entry_win,entry_r):
+    visual=w.get_screen().get_rgba_visual()
+    if visual:w.set_visual(visual)
+    w.set_app_paintable(True)
+    w.connect("composited-changed",lambda win:win.queue_draw())
+    w.set_accept_focus(False)
+    w.set_focus_on_map(False)
+    w.connect("size-allocate",lambda win,_:rounded(win,KB_PANEL_R))
+    da=Gtk.DrawingArea()
+    da.set_size_request(KB_L_POS[2] if side=='L' else KB_R_POS[2],KB_L_POS[3])
+    da.add_events(Gdk.EventMask.BUTTON_PRESS_MASK|Gdk.EventMask.BUTTON_RELEASE_MASK|Gdk.EventMask.TOUCH_MASK)
+    da.connect("draw",_kb_draw(side))
+    w.add(da)
+    g=Gtk.GestureMultiPress.new(da)
+    g.set_button(0)
+    g.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+    g.connect("pressed",lambda gest,np,x,y,s=side:_kb_pressed_cb(s,gest,np,x,y))
+    g.connect("released",lambda gest,np,x,y,s=side:_kb_released_cb(s,gest,np,x,y))
+    w.connect("focus-out-event",lambda win,e,s=side:(_kb_clear_touches(s),False)[1])
     w.connect("delete-event",lambda *_:(hide(),True)[1])
     w.connect("key-press-event",input_key)
+    kb_da[side]=da
+    if side=="L":entry_win=w
+    else:entry_r=w
 
 def toggle_keyboard(hide_only=False):
     if keys_open():hide();return
@@ -572,12 +755,13 @@ def hide():
     animation+=1
     if dashboard is not None:dashboard.hide()
     if keys_open():
-        caps.set_active(False)
-        symbols.set_active(False)
-        space.set_label("空格")
+        _st_caps[0]=False
+        _st_sym[0]=False
+        _st_ime[0]=False
+        _kb_clear_touches()
         entry_win.hide()
         entry_r.hide()
-        ime.set_active(False)
+        _kb_composite(False)
         spawn("busctl","--user","call",kb_name,kb_path,kb_iface,"Hide")
     flag.write_text("0")
     panel.hide()
@@ -756,4 +940,10 @@ update()
 if action!="background":
     dispatch(action)
     update()
-Gtk.main()
+# Release the temporary compositor setting on orderly shutdown or service restart.
+import signal
+GLib.unix_signal_add(GLib.PRIORITY_DEFAULT,signal.SIGTERM,Gtk.main_quit)
+try:
+    Gtk.main()
+finally:
+    _kb_composite(False)

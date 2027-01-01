@@ -99,7 +99,7 @@ class Agent:
         self.cancel = None
         self.stopping = False
         self.edge_mode = False
-        self.touch_requested = False
+        self.touch_requested = True
         self.want=False
         self.cleanup=False
         self.retry_at=0
@@ -243,7 +243,6 @@ class Agent:
             self.since = time.time()
             self.stopping = False
             self.retry_at=time.monotonic()+6
-            self.touch_requested = False
             cancel = threading.Event()
             self.cancel = cancel
         threading.Thread(target=self._start_worker, args=(cancel,), daemon=True, name="start-worker").start()
@@ -292,7 +291,6 @@ class Agent:
                     self.message = es.get("message") or f"引擎异常退出 (代码 {rc})"
                 self.stopping = False
                 self.since = time.time()
-            self.touch_requested = False
             had_edge = self.edge_mode
             self.edge_mode = False
             self.sync_bridge()
@@ -331,7 +329,6 @@ class Agent:
                 self.since = time.time()
                 return self.status()
             self.stopping = True
-            self.touch_requested = False
             had_edge = self.edge_mode
             self.edge_mode = False
             self.sync_bridge()
